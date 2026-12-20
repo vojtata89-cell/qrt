@@ -1,0 +1,193 @@
+package engine
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"strings"
+	"time"
+
+	"qrt/internal/agent"
+)
+
+// Said is one message of the shared conversation. Planning, chat and work on
+// tasks all write into the same one, so every model can know what the others
+// and the user talked about. It is stored and survives closing the app.
+type Said struct {
+	At   time.Time `json:"at"`
+	From string    `json:"from"` // "You" is the user
+	To   string    `json:"to,omitempty"`
+	Text string    `json:"text"`
+	Bad  bool      `json:"bad,omitempty"`
+}
+
+const (
+	keepTalk    = 400  // messages kept in memory
+	recentTalk  = 24   // messages a model gets at most
+	longMessage = 1500 // a longer one is shortened for the others
+	allTalk     = 14000
+)
+
+// memory is what is stored about the conversations of single models.
+type memory struct {
+	Chat  map[agent.Worker]string    `json:"chat"`  // sessions of claude and agy
+	Heard map[agent.Worker]time.Time `json:"heard"` // until when each knows the conversation
+	Told  map[agent.Worker]string    `json:"told"`  // the last introduction each got
+}
+
+func (e *Engine) loadMemory() {
+	e.mem = memory{map[agent.Worker]string{}, map[agent.Worker]time.Time{}, map[agent.Worker]string{}}
+	e.restored = map[agent.Worker]bool{}
+	if b, err := os.ReadFile(e.P.StatePath("state.json")); err == nil {
+		var m memory
+		if json.Unmarshal(b, &m) == nil {
+			maps.Copy(e.mem.Chat, m.Chat)
+			maps.Copy(e.mem.Heard, m.Heard)
+			maps.Copy(e.mem.Told, m.Told)
+		}
+	}
+	for w := range e.mem.Chat {
+		e.restored[w] = true
+	}
+	f, err := os.Open(e.P.StatePath("talk.jsonl"))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<24)
+	for sc.Scan() {
+		var s Said
+		if json.Unmarshal(sc.Bytes(), &s) == nil && s.Text != "" {
+			e.talk = append(e.talk, s)
+		}
+	}
+	e.talk = e.talk[max(0, len(e.talk)-keepTalk):]
+}
+
+// saveMemory must be called with the lock held.
+func (e *Engine) saveMemory() {
+	if b, err := json.Marshal(e.mem); err == nil {
+		os.WriteFile(e.P.StatePath("state.json"), b, 0o600)
+	}
+}
+
+// Talk returns the stored conversation.
+func (e *Engine) Talk() []Said {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]Said(nil), e.talk...)
+}
+
+// ForgetChat starts new conversations. The old one stays in a file.
+func (e *Engine) ForgetChat() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	os.Rename(e.P.StatePath("talk.jsonl"), e.P.StatePath("talk.old.jsonl"))
+	os.Remove(e.P.StatePath("state.json"))
+	e.talk = nil
+	e.mem = memory{map[agent.Worker]string{}, map[agent.Worker]time.Time{}, map[agent.Worker]string{}}
+	e.restored = map[agent.Worker]bool{}
+}
+
+// say adds a message to the shared conversation without showing it, because
+// the user has already seen it as it was written.
+func (e *Engine) say(from, to, text string) { e.remember(Said{From: from, To: to, Text: text}) }
+
+func (e *Engine) remember(s Said) {
+	if s.Text = strings.TrimSpace(s.Text); s.Text == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s.At = time.Now()
+	if n := len(e.talk); n > 0 && !s.At.After(e.talk[n-1].At) {
+		s.At = e.talk[n-1].At.Add(time.Microsecond)
+	}
+	e.talk = append(e.talk, s)
+	e.talk = e.talk[max(0, len(e.talk)-keepTalk):]
+	appendJSON(e.P.StatePath("talk.jsonl"), s)
+}
+
+func appendJSON(path string, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Write(append(b, '\n'))
+}
+
+func person(s string) string {
+	if s == "You" {
+		return "the user"
+	}
+	return s
+}
+
+// digest writes down messages for a model, the newest ones win when there is
+// too much. Call it with the lock held.
+func (e *Engine) digest(news []Said) string {
+	if len(news) == 0 {
+		return ""
+	}
+	var out []string
+	size, i := 0, len(news)
+	for i > 0 && len(out) < recentTalk {
+		s := news[i-1]
+		to := ""
+		if s.To != "" {
+			to = " to " + person(s.To)
+		}
+		l := fmt.Sprintf("[%s, %s%s] %s", s.At.Format("Jan 2 15:04"), person(s.From), to, clip(s.Text, longMessage))
+		if size += len(l); size > allTalk && len(out) > 0 {
+			break
+		}
+		out = append(out, l)
+		i--
+	}
+	var b strings.Builder
+	if i > 0 {
+		fmt.Fprintf(&b, "(%d older messages left out)\n", i)
+	}
+	for j := len(out) - 1; j >= 0; j-- {
+		b.WriteString(out[j] + "\n")
+	}
+	fmt.Fprintf(&b, "(The whole conversation is in %s, one JSON message per line. Look there before you say you do not know what was discussed.)\n", e.P.StatePath("talk.jsonl"))
+	return b.String()
+}
+
+// context is what a model must know before it reads a message in the chat:
+// where it is, when that changed, and what was said since it spoke last.
+func (e *Engine) context(w agent.Worker) string {
+	about := e.about(w)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var b strings.Builder
+	if e.mem.Told[w] != about {
+		b.WriteString(about + "\n\n")
+		e.mem.Told[w] = about
+	}
+	fresh := e.mem.Chat[w] == ""
+	var news []Said
+	for _, s := range e.talk {
+		// its own messages it remembers itself, unless it starts from scratch
+		if s.At.After(e.mem.Heard[w]) && (fresh || (s.From != w.Label() && s.To != w.Label())) {
+			news = append(news, s)
+		}
+	}
+	e.mem.Heard[w] = time.Now()
+	if d := e.digest(news); d != "" {
+		b.WriteString("The shared conversation since your last message. It covers planning, chat and work on tasks:\n" + d + "\n")
+	}
+	if b.Len() > 0 {
+		b.WriteString("The message for you:\n")
+	}
+	return b.String()
+}

@@ -69,6 +69,15 @@ type App struct {
 	quitting bool
 	quitAt   time.Time
 	usageAt  time.Time
+	sel      selection
+	screen   []string // the last drawn screen
+	feedAt   int      // where the updates are on the screen
+	feedH    int
+	flash    string
+	flashAt  time.Time
+	status   bool // the overview of the plan is open
+	statusAt int
+	Notes    []string // shown after the start, such as a missing app
 }
 
 func newInput() textinput.Model {
@@ -91,11 +100,18 @@ func NewApp(agents map[agent.Kind]agent.Agent, emit func(any), start string) *Ap
 		limits: map[agent.Kind]agent.Limits{}, models: map[agent.Kind][]string{}}
 }
 
+func (a *App) startNotes() {
+	for _, n := range a.Notes {
+		a.addLog(engine.LogMsg{From: "qrt", Text: n, Bad: true})
+	}
+}
+
 func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
 func (a *App) Init() tea.Cmd {
+	a.startNotes()
 	cmds := []tea.Cmd{tick(), textinput.Blink, a.refreshLimits()}
 	for k, ag := range a.agents {
 		cmds = append(cmds, func() tea.Msg {
@@ -232,7 +248,7 @@ func (a *App) apply(m any) tea.Cmd {
 		}
 	case engine.AgentMsg:
 		if m.Event.Type == agent.EvText {
-			a.feed.write(m.Lane, m.Who, m.Event.Text)
+			a.feed.write(m.Lane, m.Who, m.To, m.Event.Text)
 		} else if l := a.lane(m.Lane); l != nil {
 			l.event(m.Event)
 		}
@@ -250,6 +266,8 @@ func (a *App) apply(m any) tea.Cmd {
 		a.limits[m.Kind] = old
 	case engine.LogMsg:
 		a.addLog(m)
+	case engine.FlashMsg:
+		a.say(m.Text)
 	case engine.PhaseMsg:
 		if a.phase == "" && m.Text != "" {
 			a.since = time.Now()
@@ -287,6 +305,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.w, a.h = m.Width, m.Height
+		a.sel = selection{}
 		a.input.SetWidth(max(5, a.w-5))
 	case tickMsg:
 		a.now = time.Time(m)
@@ -322,7 +341,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.lanes, a.focus, a.zoom = nil, 0, false
 		a.feed = feed{}
+		talk := a.e.Talk()
+		a.feed.restore(talk)
+		a.history = nil
+		for _, s := range talk {
+			if s.From == "You" && s.To != "team" {
+				a.history = append(a.history, s.Text)
+			}
+		}
+		a.histPos = len(a.history)
 		a.setLanes()
+		a.startNotes()
 		a.note("opened project %s", a.p.Name())
 	case editedMsg:
 		a.fail(m.err)
@@ -355,12 +384,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if l := a.laneAt(m.X, m.Y); l != nil {
 			l.scroll = max(0, l.scroll+d)
 		} else {
-			a.feed.scroll = max(0, a.feed.scroll+d)
+			a.scroll(d)
 		}
 	case tea.MouseClickMsg:
+		if m.Button != tea.MouseLeft {
+			break
+		}
 		if l := a.laneAt(m.X, m.Y); l != nil && len(a.dialogs) == 0 {
 			a.setFocus(l.ID)
 		}
+		a.selStart(tea.Mouse(m))
+	case tea.MouseMotionMsg:
+		a.selDrag(tea.Mouse(m))
+	case tea.MouseReleaseMsg:
+		return a, a.selEnd(tea.Mouse(m))
 	case tea.KeyPressMsg:
 		return a, a.key(m)
 	default:
@@ -373,6 +410,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // scroll moves the enlarged column, otherwise the updates.
 func (a *App) scroll(d int) {
+	if a.status {
+		a.statusAt = max(0, a.statusAt-d)
+		return
+	}
 	if a.zoom && len(a.lanes) > 0 {
 		l := a.lanes[a.focus]
 		l.scroll = max(0, l.scroll+d)
@@ -410,9 +451,15 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 		a.note("agents are working, ctrl+c once more stops them and quits")
 		return nil
 	}
-	if s == "ctrl+f" {
-		a.zoom = !a.zoom
+	if s == "esc" && a.sel.on { // only the selection, nothing else is lost
+		a.sel = selection{}
 		return nil
+	}
+	if len(a.dialogs) == 0 && a.feed.mark != nil {
+		return a.copyKey(s)
+	}
+	if cmd, ok := a.navKey(s); ok {
+		return cmd
 	}
 	if len(a.dialogs) > 0 {
 		// a short guard so that an enter meant for the text does not confirm a fresh dialog
@@ -493,9 +540,19 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 	case "pgdown":
 		a.scroll(-8)
 		return nil
+	case "alt+c":
+		a.startCopy()
+		return nil
 	case "esc":
-		a.input.Reset()
-		a.zoom = false
+		// one thing at a time, so that a draft is not lost by closing a view
+		switch {
+		case a.status:
+			a.status = false
+		case a.zoom:
+			a.zoom = false
+		default:
+			a.input.Reset()
+		}
 		return nil
 	}
 	a.suggest = 0
@@ -662,7 +719,7 @@ func (a *App) render() []string {
 			a.input.Placeholder = "message " + a.lanes[a.focus].Who.Label() + " · /plan idea · /help"
 		}
 		bottom = append(bottom, rule("", a.w), fit(" "+a.input.View(), a.w),
-			fit(dim.Render(" tab model · pgup/pgdn updates · ctrl+f enlarge column · ctrl+c quit"), a.w))
+			a.footer())
 	}
 	mid := a.h - len(out) - len(bottom)
 	const feedMin = 3
@@ -686,15 +743,26 @@ func (a *App) render() []string {
 	if mid-gridH < feedMin {
 		gridH = mid
 	}
+	a.feedH = 0
+	if a.status && mid > 0 {
+		a.cells = a.cells[:0]
+		return append(append(out, a.statusView(mid)...), bottom...)
+	}
 	out = append(out, a.grid(len(out), gridH)...)
 	if gridH < mid {
+		a.feedAt, a.feedH = len(out), mid-gridH
 		out = append(out, a.feed.view(a.w, mid-gridH)...)
 	}
 	return append(out, bottom...)
 }
 
 func (a *App) View() tea.View {
-	v := tea.NewView(strings.Join(a.render(), "\n"))
+	if a.sel.on && a.sel.moved && len(a.sel.screen) == a.h {
+		a.screen = a.sel.highlight()
+	} else {
+		a.screen = a.render()
+	}
+	v := tea.NewView(strings.Join(a.screen, "\n"))
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = "qrt"

@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -91,31 +93,110 @@ func (e *Engine) teamText() string {
 	return "Team members for the agent field, use no others: " + strings.Join(out, "; ") + "."
 }
 
+const mailHow = `To write to a colleague, end your answer with a line that starts with their name:
+@helium: your message
+You can write to several, each on its own line, or to everyone with @all:. Put these lines at the very end. The app delivers them, you get the replies and continue. It really works: whoever is on the team gets the message and answers.`
+
+// place says where the model is and what the user sees.
+func (e *Engine) place(me agent.Worker) string {
+	return fmt.Sprintf("You are %s, a member of a team of AI models inside qrt, a terminal app that joins Claude Code (Opus, Sonnet) and the Antigravity CLI (Neon, Helium). "+
+		"The user sees one screen: at the top a column for each model with its steps, below them shared updates where everything you write appears under your name, next to the messages of the user and the other models. "+
+		"You do not run in a separate window, all of you work with the same user on the same project.", me.Label())
+}
+
+// where introduces a model that gets a step of planning or a task.
+func (e *Engine) where(t turn) string {
+	var b strings.Builder
+	b.WriteString("\n\nWhere you are: " + e.place(t.who) + "\n")
+	fmt.Fprintf(&b, "The project is %s in %s.", e.P.Name(), e.P.Dir)
+	if t.dir != e.P.Dir {
+		b.WriteString(" The current folder is a separate working copy of it.")
+	}
+	b.WriteString(e.emptyNote())
+	if t.with != "" {
+		b.WriteString("\nWho you work with now: " + t.with)
+	}
+	if t.recall {
+		e.mu.Lock()
+		if d := e.digest(e.talk); d != "" {
+			b.WriteString("\nWhat was said in the shared conversation so far:\n" + d)
+		}
+		e.mu.Unlock()
+	}
+	return b.String()
+}
+
+// emptyNote warns that the code may be elsewhere, so that nobody concludes
+// there is nothing to work on.
+func (e *Engine) emptyNote() string {
+	ents, _ := os.ReadDir(e.P.Dir)
+	for _, x := range ents {
+		if x.Name() != ".git" && x.Name() != ".qrt" {
+			return ""
+		}
+	}
+	s := " This project is still empty."
+	parent := filepath.Dir(e.P.Dir)
+	if home, _ := os.UserHomeDir(); parent == home {
+		return s
+	}
+	var others []string
+	ents, _ = os.ReadDir(parent)
+	for _, x := range ents {
+		if x.IsDir() && x.Name() != e.P.Name() && !strings.HasPrefix(x.Name(), ".") && len(others) < 30 {
+			others = append(others, x.Name())
+		}
+	}
+	if len(others) > 0 {
+		s += " Other projects of the user in " + parent + ": " + strings.Join(others, ", ") +
+			". When the user talks about one of them, its code is there: read it there and recommend /open with its name, because /plan and /execute work only in the open project."
+	}
+	return s
+}
+
 // about tells a model in a conversation where it is and who is around.
 func (e *Engine) about(me agent.Worker) string {
 	cfg := e.config()
 	var b strings.Builder
-	fmt.Fprintf(&b, "You are %s, a member of a team of AI models inside qrt, a terminal app that joins Claude Code and the Antigravity CLI. "+
-		"You talk with the user in the shared conversation of the project in the current folder. The team now:\n", me.Label())
+	b.WriteString(e.place(me) + "\n\n")
+	fmt.Fprintf(&b, "The open project is %s, the current folder %s.%s\n\nThe team now:\n", e.P.Name(), e.P.Dir, e.emptyNote())
 	for _, w := range agent.Workers {
 		state := w.Duty()
 		if w == cfg.Lead {
-			state += "; leads /plan and /execute"
+			state += "; leads the team, /plan and /execute"
+		}
+		if w == me {
+			state += " (this is you)"
 		}
 		if !cfg.On(w) {
 			state = "off the team, cannot be reached"
 		}
 		fmt.Fprintf(&b, "- %s (model %s): %s\n", w.Label(), cfg.Shown(w), state)
 	}
+	b.WriteString("\nEvery message says who it is from: the user, or a colleague by name. The shared conversation, which you get with it, also has what was said without you, in planning and in work on tasks.\n")
 	if !e.alone() {
-		b.WriteString(`
-You can talk to your colleagues. To send a message, end your answer with a line that starts with the colleague's name like this:
-@helium: your message
-You can write to several colleagues, each on its own line, always at the very end. The app delivers the messages and gives you the replies, then you continue. A colleague sees the project and the recent conversation. Write to them when the user asks for it or when they are clearly better suited, for example Helium for web search. Every message uses up the user's limit, so do not write without a reason, and never pretend you talked to someone.
+		lead := cfg.Lead.Label()
+		b.WriteString("\n" + mailHow + "\n\nHow the team works:\n")
+		if me == cfg.Lead {
+			b.WriteString("- You lead. For bigger or unclear work decide the approach and who does which part, then give the parts to colleagues by message and check what they return. Do yourself only what the others would probably not manage.\n")
+		} else {
+			fmt.Fprintf(&b, "- %s leads. Before bigger or unclear work, ask %s for the approach first instead of starting alone. When tests fail and your first fix does not help, go to %s as well.\n", lead, lead, lead)
+		}
+		if cfg.On(agent.Neon) {
+			if me == agent.Neon {
+				b.WriteString("- You write the bigger code for the team.\n")
+			} else {
+				b.WriteString("- Neon writes the bigger code. When something needs more than a small change, hand the writing to Neon with a clear description and check the result.\n")
+			}
+		}
+		b.WriteString(`- When the user wants you to consult others or work together, really write to them, in this answer. Do not only promise it and do not decide for them.
+- Tell a colleague everything they need: what the user wants, where the code is, what is done and what exactly you want back. They may change files in the project, only one of you works at a time.
+- After a bigger change let a colleague check it before you call it done.
+- Answer simple questions and do small things alone, every message uses up the user's limit. Never claim that you talked to someone when you did not.
 `)
 	}
 	b.WriteString("\nOnly the user can type app commands, you can only recommend them. When the user asks how to change something in qrt, such as the team, models, lead or permissions, " +
 		"answer from this list and do not search the project for it:\n" + e.Help +
-		"\nThe plan, if there is one, is in .qrt/plan.md. Bigger work is better done with /plan and /execute.")
+		"\nThe plan, if there is one, is in .qrt/plan.md. Work that needs several people for longer is better done with /plan and /execute.")
 	return b.String()
 }

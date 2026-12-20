@@ -4,93 +4,168 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"qrt/internal/agent"
 	"qrt/internal/project"
 )
 
-// said is one message of the shared conversation.
-type said struct {
-	from, to string
-	text     string
-}
-
 const (
-	maxMessages = 8 // between models for one message of the user
-	recentTalk  = 12
+	maxMessages = 12 // between models for one message of the user
+	maxDepth    = 2  // the one who is asked may ask someone else, but no further
 )
 
+// letter is a message of the user on its way to one or more models.
+type letter struct {
+	to         []agent.Worker
+	role, text string
+}
+
 // Chat sends a message to one or more models and continues the earlier
-// conversation. They answer one after another, so each knows the answers before.
+// conversation. They answer one after another, so each knows the answers
+// before. While the models work, the message waits for the next step.
 func (e *Engine) Chat(to []agent.Worker, role, text string) error {
-	return e.start(func(ctx context.Context) error {
+	e.hear(text)
+	name := "all"
+	if len(to) == 1 {
+		name = to[0].Label()
+	}
+	busy := e.Busy()
+	e.log("You", name, "%s", text)
+	e.mu.Lock()
+	e.queue = append(e.queue, letter{to, role, text})
+	e.mu.Unlock()
+	if busy {
+		e.emit(FlashMsg{"your message will be delivered after the current step"})
+	}
+	e.deliver()
+	return nil
+}
+
+// FlashMsg is a short notice that does not belong to the conversation.
+type FlashMsg struct{ Text string }
+
+// deliver starts handing over waiting messages unless something already runs.
+func (e *Engine) deliver() {
+	e.mu.Lock()
+	n := len(e.queue)
+	e.mu.Unlock()
+	if n == 0 {
+		return
+	}
+	e.start(func(ctx context.Context) error {
 		e.emit(PhaseMsg{"chat"})
-		e.hear(text)
-		name := "all"
-		if len(to) == 1 {
-			name = to[0].Label()
-		}
-		e.log("You", name, "%s", text)
-		for i, w := range to {
-			if i == 0 {
-				e.say("the user", name, text)
+		for {
+			e.mu.Lock()
+			if len(e.queue) == 0 {
+				e.mu.Unlock()
+				return nil
 			}
-			if err := e.converse(ctx, w, role, text); err != nil {
-				return err
+			l := e.queue[0]
+			e.queue = e.queue[1:]
+			e.mu.Unlock()
+			for _, w := range l.to {
+				left := maxMessages
+				if _, err := e.converse(ctx, talker{who: w}, l.role, l.text, &left); err != nil {
+					return err
+				}
 			}
 		}
-		return nil
 	})
 }
 
-// converse lets a model answer and delivers its messages to colleagues until
-// it has nothing more to send.
-func (e *Engine) converse(ctx context.Context, w agent.Worker, role, text string) error {
-	prompt, sent := text, 0
-	for {
-		answer, err := e.chatTurn(ctx, w, role, prompt)
-		if err != nil {
-			return err
+// waiting takes messages the user wrote to this model in the meantime.
+func (e *Engine) waiting(w agent.Worker) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out string
+	var rest []letter
+	for _, l := range e.queue {
+		if len(l.to) == 1 && l.to[0] == w && l.role == "" {
+			out += "\n\nMeanwhile the user wrote to you:\n" + l.text
+		} else {
+			rest = append(rest, l)
 		}
-		own, mail := e.messages(w, answer)
-		e.say(w.Label(), "the user", own)
-		if len(mail) == 0 || sent >= maxMessages {
-			return nil
+	}
+	e.queue = rest
+	return out
+}
+
+// talker is a model in a conversation and the colleagues waiting for it.
+type talker struct {
+	who   agent.Worker
+	chain []agent.Worker
+}
+
+// to is who gets the answer.
+func (t talker) to() string {
+	if len(t.chain) == 0 {
+		return ""
+	}
+	return t.chain[len(t.chain)-1].Label()
+}
+
+// converse lets a model answer and delivers its messages to colleagues until
+// it has nothing more to send. It returns the final answer.
+func (e *Engine) converse(ctx context.Context, t talker, role, text string, left *int) (string, error) {
+	to := t.to()
+	if to == "" {
+		to = "You"
+	}
+	prompt, last := text, false
+	for {
+		answer, err := e.chatTurn(ctx, t, role, prompt)
+		if err != nil {
+			return "", err
+		}
+		own, mail := e.messages(t.who, answer, t.chain)
+		e.say(t.who.Label(), to, own)
+		if len(mail) == 0 || last || len(t.chain) >= maxDepth {
+			if len(t.chain) == 0 {
+				if more := e.waiting(t.who); more != "" {
+					prompt, last = strings.TrimSpace(more), *left == 0
+					continue
+				}
+			}
+			return own, nil
 		}
 		var replies strings.Builder
 		for _, m := range mail {
-			if sent++; sent > maxMessages {
-				fmt.Fprintf(&replies, "%s did not get your message, this was too many for one question.\n\n", m.to.Label())
+			if *left == 0 {
+				fmt.Fprintf(&replies, "%s did not get your message, there were too many for one question.\n\n", m.to.Label())
 				continue
 			}
-			reply, err := e.chatTurn(ctx, m.to, "", "Your colleague "+w.Label()+" writes to you:\n"+m.text+
-				"\n\nAnswer them directly and briefly. This time do not send messages to others.")
+			*left--
+			e.say(t.who.Label(), m.to.Label(), m.text)
+			reply, err := e.converse(ctx, talker{m.to, append(append([]agent.Worker{}, t.chain...), t.who)}, "",
+				letterText(t.who, m.text, len(t.chain)+1 < maxDepth), left)
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return "", ctx.Err()
 			}
-			e.say(w.Label(), m.to.Label(), m.text)
 			if err != nil {
 				e.bad(m.to.Label(), "could not answer: %s", firstLine(err.Error()))
 				reply = "(could not answer: " + firstLine(err.Error()) + ")"
 			}
-			e.say(m.to.Label(), w.Label(), reply)
-			fmt.Fprintf(&replies, "%s replied:\n%s\n\n", m.to.Label(), reply)
+			fmt.Fprintf(&replies, "%s replied to you:\n%s\n\n", m.to.Label(), reply)
 		}
-		prompt = replies.String() + "Continue with what the user wanted. The user already sees these replies, so do not repeat them."
-		if sent >= maxMessages {
+		prompt = replies.String() + "Continue with what " + person(to) + " wanted. You can write to colleagues again if something is still open. The user already sees these replies, so do not repeat them, only say what follows from them."
+		if last = *left == 0; last {
 			prompt += " Do not send any more messages, finish with what you have."
+		}
+		if len(t.chain) == 0 {
+			prompt += e.waiting(t.who)
 		}
 	}
 }
 
-func (e *Engine) say(from, to, text string) {
-	if text = strings.TrimSpace(text); text == "" {
-		return
+func letterText(from agent.Worker, text string, more bool) string {
+	s := from.Label() + ", your colleague, writes to you. This is not the user:\n" + text +
+		"\n\nYour answer goes back to " + from.Label() + ", the user can read it too. Answer to the point, and if they ask for work, do it and say what you did."
+	if more {
+		return s + " If you need someone else for it, you can write to them the same way."
 	}
-	e.mu.Lock()
-	e.talk = append(e.talk, said{from, to, text})
-	e.mu.Unlock()
+	return s + " This time do not send messages to others."
 }
 
 type message struct {
@@ -98,86 +173,141 @@ type message struct {
 	text string
 }
 
-var mailRE = regexp.MustCompile(`(?mi)^[ \t>*-]*@(opus|neon|sonnet|helium)\*{0,2}:\*{0,2}[ \t]*`)
+// MailRE finds lines that address a colleague, such as "@helium: hello".
+var MailRE = regexp.MustCompile(`(?mi)^[ \t>*-]*@(opus|neon|sonnet|helium|all|team)\*{0,2}:\*{0,2}[ \t]*`)
 
-// messages splits an answer into the part for the user and messages to colleagues.
-func (e *Engine) messages(me agent.Worker, s string) (string, []message) {
-	at := mailRE.FindAllStringSubmatchIndex(s, -1)
+// messages splits an answer into the part for the reader and messages to
+// colleagues. Those who wait for this answer read it anyway.
+func (e *Engine) messages(me agent.Worker, s string, chain []agent.Worker) (string, []message) {
+	at := MailRE.FindAllStringSubmatchIndex(s, -1)
 	if len(at) == 0 {
 		return s, nil
 	}
+	own := s[:at[0][0]]
 	var out []message
 	for i, m := range at {
 		end := len(s)
 		if i+1 < len(at) {
 			end = at[i+1][0]
 		}
-		to, _ := agent.ParseWorker(s[m[2]:m[3]])
 		text := strings.TrimSpace(s[m[1]:end])
-		if to != me && text != "" && e.on(to) {
-			out = append(out, message{to, text})
+		if text == "" {
+			continue
+		}
+		to := e.config().Members()
+		if w, ok := agent.ParseWorker(s[m[2]:m[3]]); ok {
+			to = []agent.Worker{w}
+		}
+		for _, w := range to {
+			switch {
+			case slices.Contains(chain, w):
+				if len(to) == 1 {
+					own += text + "\n"
+				}
+			case w != me && e.on(w):
+				out = append(out, message{w, text})
+			}
 		}
 	}
-	return s[:at[0][0]], out
+	return own, out
 }
 
-// context is what a model must know before it reads a message: where it is,
-// when that changed, and what was said since it spoke last.
-func (e *Engine) context(w agent.Worker) string {
-	about := e.about(w)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	var b strings.Builder
-	if e.told[w] != about {
-		b.WriteString(about + "\n\n")
-		e.told[w] = about
-	}
-	var news []said
-	for _, s := range e.talk[min(e.heard[w], len(e.talk)):] {
-		if s.from != w.Label() && s.to != w.Label() {
-			news = append(news, s)
+// consult lets a model that works on a task ask its colleagues.
+func (e *Engine) consult(ctx context.Context, work *turn, res agent.Result) (agent.Result, error) {
+	for left := 4; ; {
+		own, mail := e.messages(work.who, res.Text, nil)
+		res.Text = own
+		if len(mail) == 0 || left == 0 {
+			return res, nil
+		}
+		me := work.who.Label()
+		e.say(me, "", own)
+		var replies strings.Builder
+		for _, m := range mail {
+			if left == 0 {
+				fmt.Fprintf(&replies, "%s did not get your message, there were too many.\n\n", m.to.Label())
+				continue
+			}
+			left--
+			e.say(me, m.to.Label(), m.text)
+			r, err := e.run(ctx, turn{who: m.to, web: true, dir: work.dir, id: work.id, task: "Advice for " + me + " on " + work.id, to: me, recall: true,
+				with:   me + " is working on this task in the current folder and waits for your answer.",
+				prompt: letterText(work.who, m.text, false) + " Their unfinished work is in the current folder, do not change files.\n\nTheir task:\n" + work.brief})
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			if err != nil {
+				e.bad(m.to.Label(), "could not answer: %s", firstLine(err.Error()))
+				r.Text = "(could not answer: " + firstLine(err.Error()) + ")"
+			}
+			e.say(m.to.Label(), me, r.Text)
+			fmt.Fprintf(&replies, "%s replied to you:\n%s\n\n", m.to.Label(), r.Text)
+		}
+		work.session = res.Session
+		work.prompt = replies.String() + "Continue with your task. " + updates
+		var err error
+		if res, err = e.attempt(ctx, work); err != nil {
+			return res, err
 		}
 	}
-	e.heard[w] = len(e.talk)
-	if len(news) > recentTalk {
-		news = news[len(news)-recentTalk:]
-	}
-	if len(news) > 0 {
-		b.WriteString("Said in the shared conversation since your last message:\n")
-		for _, s := range news {
-			fmt.Fprintf(&b, "[%s to %s] %s\n", s.from, s.to, clip(s.text, 600))
-		}
-		b.WriteString("\n")
-	}
-	if b.Len() > 0 {
-		b.WriteString("The message for you:\n")
-	}
-	return b.String()
 }
 
 // chatTurn is one answer of one model.
-func (e *Engine) chatTurn(ctx context.Context, w agent.Worker, role, text string) (string, error) {
+func (e *Engine) chatTurn(ctx context.Context, who talker, role, text string) (string, error) {
+	w := who.who
 	ask := e.config().Permissions == project.PermAsk
-	t := turn{who: w, web: true, role: role, prompt: e.context(w) + text, dir: e.P.Dir, edit: true, confirm: ask}
-	e.mu.Lock()
-	t.session = e.chat[w]
-	e.mu.Unlock()
-	if ask && w.Kind() == agent.Gemini {
-		t.confirm = false
-		return e.chatIsolated(ctx, t)
+	t := turn{who: w, web: true, role: role, dir: e.P.Dir, edit: true, confirm: ask, chat: true, to: who.to()}
+	t.task = "Chat with you"
+	if t.to != "" {
+		t.task = "Answering " + t.to
 	}
-	return e.answer(ctx, t)
+	for {
+		t.prompt = e.context(w) + text
+		e.mu.Lock()
+		t.session = e.mem.Chat[w]
+		old := e.restored[w]
+		delete(e.restored, w)
+		e.mu.Unlock()
+		var answer string
+		var err error
+		if ask && w.Kind() == agent.Gemini {
+			t.confirm = false
+			answer, err = e.chatIsolated(ctx, t)
+		} else {
+			answer, err = e.answer(ctx, t)
+		}
+		if err == nil || !old || ctx.Err() != nil {
+			return answer, err
+		}
+		// the app no longer has the session from last time, start a new one
+		// from the stored conversation
+		e.mu.Lock()
+		delete(e.mem.Chat, w)
+		e.mu.Unlock()
+		e.unlearn(w)
+	}
+}
+
+// unlearn makes the model get the introduction and the conversation again.
+func (e *Engine) unlearn(w agent.Worker) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.mem.Told, w)
+	delete(e.mem.Heard, w)
+	e.saveMemory()
 }
 
 func (e *Engine) answer(ctx context.Context, t turn) (string, error) {
 	res, err := e.run(ctx, t)
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if res.Session != "" {
-		e.chat[t.who] = res.Session
+		e.mem.Chat[t.who] = res.Session
 	}
-	if err != nil && e.chat[t.who] == "" {
-		e.told[t.who], e.heard[t.who] = "", 0 // it never got the introduction
+	lost := err != nil && e.mem.Chat[t.who] == ""
+	e.saveMemory()
+	e.mu.Unlock()
+	if lost {
+		e.unlearn(t.who) // it never got the introduction
 	}
 	return res.Text, err
 }
@@ -223,14 +353,6 @@ func (e *Engine) approve(ctx context.Context, w *project.Worktree, k agent.Worke
 	a, err := e.choose(ctx, string(k), title+" · "+w.Stat(ctx), clip(agent.Clean(diff), 200000),
 		Option{"Accept", "the changes move into the project"}, Option{"Reject", "the project stays as it is"})
 	return a == "Accept", err
-}
-
-// ForgetChat starts new conversations.
-func (e *Engine) ForgetChat() {
-	e.mu.Lock()
-	e.chat, e.told = map[agent.Worker]string{}, map[agent.Worker]string{}
-	e.talk, e.heard = nil, map[agent.Worker]int{}
-	e.mu.Unlock()
 }
 
 // Custom runs a custom project command.

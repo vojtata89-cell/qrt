@@ -191,7 +191,8 @@ func (p *planner) research(ctx context.Context, who agent.Worker, prompt string)
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		r, s, err := runJSON(ctx, p.e, turn{who: who, web: true, task: "Research", dir: p.helpDir,
+		r, s, err := runJSON(ctx, p.e, turn{who: who, web: true, task: "Research for " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(), recall: true,
+			with:    p.lead.Label() + " leads the planning and asks the user questions. You report to " + p.lead.Label() + ", who compares your view with their own.",
 			session: session, prompt: prompt}, validHelper)
 		out <- helperOut{who, r, s, err}
 	}()
@@ -230,6 +231,14 @@ func (p *planner) take(ctx context.Context, c <-chan helperOut) error {
 	return nil
 }
 
+func (p *planner) partners() string {
+	s := "You lead the planning. The user answers your questions in a dialog of the app."
+	if p.help != "" {
+		s += " " + p.help.Label() + " searches the web and the project for you in the background and reports to you."
+	}
+	return s
+}
+
 func (p *planner) interview(ctx context.Context) (string, error) {
 	e := p.e
 	bg := p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+
@@ -238,7 +247,7 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 		p.idea + "\n\nThe project is in the current folder, take a quick look around. " + leadRules + "\n" + leadShape
 	for round := 1; ; round++ {
 		e.emit(PhaseMsg{fmt.Sprintf("planning · round %d", round)})
-		r, s, err := runJSON(ctx, e, turn{who: p.lead, task: "Questions", dir: p.leadDir, session: p.leadSession, prompt: prompt},
+		r, s, err := runJSON(ctx, e, turn{who: p.lead, task: "Questions for you", dir: p.leadDir, recall: true, with: p.partners(), session: p.leadSession, prompt: prompt},
 			func(r leadReply) error {
 				if err := validLead(r); err != nil {
 					return err
@@ -258,6 +267,14 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 			e.log(p.lead.Label(), "", "everything is clear, writing the plan")
 			return "plan", p.take(ctx, bg)
 		}
+		asked := "Planning, round " + fmt.Sprint(round) + ". My understanding: " + r.Understanding
+		for _, c := range r.Conflicts {
+			asked += "\nWe disagree: " + c
+		}
+		for _, q := range r.Questions {
+			asked += "\n- " + q.Text
+		}
+		e.say(p.lead.Label(), "You", asked) // the dialog shows it
 		d := &Dialog{From: string(p.lead), Title: fmt.Sprintf("Questions · round %d", round), Planning: true,
 			Body: "My understanding so far: " + agent.Clean(r.Understanding)}
 		for _, c := range r.Conflicts {
@@ -272,10 +289,13 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 		}
 		rep, err := e.ask(ctx, d)
 		if err != nil || rep.Action == "cancel" {
+			if err == nil {
+				e.log("You", "team", "ended the planning without a plan")
+			}
 			return "cancel", err
 		}
 		var qa strings.Builder
-		n := 0
+		n, short := 0, ""
 		for i, q := range r.Questions {
 			a := "(no answer)"
 			if i < len(rep.Answers) && len(rep.Answers[i]) > 0 {
@@ -283,9 +303,10 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 				n++
 			}
 			fmt.Fprintf(&qa, "Question: %s\nAnswer: %s\n", q.Text, a)
+			short += fmt.Sprintf("\n- %s %s", agent.Clean(q.Text), agent.Clean(a))
 		}
 		p.transcript.WriteString(qa.String())
-		e.log("You", "team", "answered %d of %d questions", n, len(r.Questions))
+		e.log("You", "team", "answered %d of %d questions:%s", n, len(r.Questions), short)
 		if err := p.take(ctx, bg); err != nil {
 			return "", err
 		}
@@ -356,6 +377,7 @@ Rules:
 - %s
 - Remaining limits: %s. When two members can do a task equally well, give it to the one with more left.
 - The main goal is to save the limit. Give Opus only a task where the others would probably fail, often none.
+- The user wants neon to write the bigger code. Give every larger coding task to neon if it is on the team, and smaller ones to helium or sonnet. Only a task too hard for neon goes to opus.
 - At most %d of opus and sonnet and %d of neon and helium work at the same time. Another model then reviews every task.
 - Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Still, let whatever can run in parallel.
 - Do not plan a final verification, the app does it.
@@ -374,7 +396,8 @@ Rules:
 		return pl, nil
 	}
 	critic := e.reviewer(p.lead)
-	c, _, err := runJSON(ctx, e, turn{who: critic, task: "Reviewing the plan", dir: p.helpDir,
+	c, _, err := runJSON(ctx, e, turn{who: critic, task: "Reviewing the plan of " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(),
+		with: p.lead.Label() + " wrote the plan and gets your comments.",
 		prompt: "Check your colleague's plan against what the user wanted. Look only for real problems: missing things, extra things, wrong dependencies, tasks changing the same files, unrealistic steps. Do not change anything.\n\n" +
 			"Idea:\n" + p.idea + "\n\nThe user's answers:\n" + p.transcript.String() + "\nPlan:\n" + pl.Markdown() +
 			"\nEnd with a single JSON object: {\"ok\":true,\"issues\":[\"specific problem and how to fix it\"]}"},

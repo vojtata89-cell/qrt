@@ -30,7 +30,10 @@ func (f *fake) Run(ctx context.Context, r agent.Request, ev agent.OnEvent, perm 
 	f.mu.Unlock()
 	defer func() { f.mu.Lock(); f.now--; f.mu.Unlock() }()
 	s, err := f.f(ctx, r, perm)
-	return agent.Result{Text: s, Session: "s"}, err
+	if err != nil {
+		return agent.Result{Text: s}, err
+	}
+	return agent.Result{Text: s, Session: "s", Tokens: 1000}, nil
 }
 func (f *fake) Limits(context.Context) (agent.Limits, error) { return agent.Limits{}, nil }
 func (f *fake) Models(context.Context) ([]string, error)     { return nil, nil }
@@ -77,6 +80,12 @@ func setup(t *testing.T) *rig {
 			}
 		case JobDoneMsg:
 			r.done <- m.Err
+		}
+	})
+	// the settings must still point to the test folder when the last job ends
+	t.Cleanup(func() {
+		for r.e.Busy() {
+			<-r.e.Stop()
 		}
 	})
 	return r
@@ -325,9 +334,7 @@ func TestStopDuringQuestions(t *testing.T) {
 	}
 	r.c.f = block
 	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "x")
-	if r.e.Chat([]agent.Worker{agent.Sonnet}, "", "y") != ErrBusy {
-		t.Fatal("two jobs run at once")
-	}
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "y") // waits, and stopping drops it
 	<-r.e.Stop()
 	if !errors.Is(r.wait(), context.Canceled) || r.e.Busy() {
 		t.Fatal("it did not stop")
@@ -550,15 +557,15 @@ func TestConversation(t *testing.T) {
 			t.Errorf("the introduction misses %q", x)
 		}
 	}
-	if !strings.Contains(helium[0], "Sonnet writes to you:\nare you there?\nsecond line") || !strings.Contains(helium[0], "[the user to Sonnet] try talking") {
+	if !strings.Contains(helium[0], "Sonnet, your colleague, writes to you. This is not the user:\nare you there?\nsecond line") || !strings.Contains(helium[0], "the user to Sonnet] try talking") {
 		t.Errorf("helium got %q", helium[0])
 	}
-	if !strings.Contains(sonnet[1], "Helium replied:\nyes, hello") || strings.Contains(sonnet[1], "You are Sonnet") {
+	if !strings.Contains(sonnet[1], "Helium replied to you:\nyes, hello") || strings.Contains(sonnet[1], "You are Sonnet") {
 		t.Errorf("sonnet got %q", sonnet[1])
 	}
 	r.e.Chat([]agent.Worker{agent.Sonnet, agent.Helium}, "", "hello to all of you")
 	r.wait()
-	if !strings.Contains(helium[1], "[Sonnet to the user] Helium is here.") || strings.Contains(helium[1], "You are Helium") {
+	if !strings.Contains(helium[1], "Sonnet to the user] Helium is here.") || strings.Contains(helium[1], "You are Helium") {
 		t.Errorf("helium got %q", helium[1])
 	}
 	// after the team changes everyone is told again
@@ -569,7 +576,7 @@ func TestConversation(t *testing.T) {
 	if last := sonnet[len(sonnet)-1]; !strings.Contains(last, "off the team") {
 		t.Errorf("sonnet got %q", last)
 	}
-	if _, mail := r.e.messages(agent.Sonnet, "@helium: hi"); len(mail) != 0 {
+	if _, mail := r.e.messages(agent.Sonnet, "@helium: hi", nil); len(mail) != 0 {
 		t.Error("a message went to someone off the team")
 	}
 }
@@ -631,5 +638,208 @@ func TestSmallTeams(t *testing.T) {
 	r.e.Execute()
 	if err := r.wait(); err != nil || r.read("T2.txt") != "T2" || len(r.g.calls) != 0 {
 		t.Fatal(err, r.logs)
+	}
+}
+
+// What was said while planning is known in the chat, also after a restart.
+func TestSharedMemory(t *testing.T) {
+	r := setup(t)
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		return `{"understanding":"u","conflicts":["colour or not"],"questions":[{"text":"which colour?"}]}`, nil
+	}
+	r.g.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) {
+		return `{"understanding":"g","findings":["the code is elsewhere"],"questions":[]}`, nil
+	}
+	n := 0
+	r.answer = func(*Dialog) Reply {
+		if n++; n == 2 {
+			return Reply{Action: "cancel"}
+		}
+		return pick("deep blue")
+	}
+	r.e.Plan("paint the whole thing")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	var got []agent.Request
+	talk := func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		got = append(got, q)
+		return "ok", nil
+	}
+	r.c.f = talk
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "what did we discuss")
+	r.wait()
+	for _, x := range []string{"paint the whole thing", "which colour? deep blue", "colour or not", "Helium to Opus] g\n- the code is elsewhere", "ended the planning without a plan", "This project is still empty"} {
+		if !strings.Contains(got[0].Prompt, x) {
+			t.Errorf("the chat does not know %q", x)
+		}
+	}
+	// a new run of the app: the session goes on and nothing is told twice
+	agents := r.e.Agents
+	r.e = New(r.p, agents, r.e.emit)
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "and now")
+	r.wait()
+	if got[1].Session != "s" || strings.Contains(got[1].Prompt, "You are Sonnet") || strings.Contains(got[1].Prompt, "deep blue") {
+		t.Errorf("after a restart sonnet got %q in session %q", got[1].Prompt, got[1].Session)
+	}
+	// the session is gone: the model starts again from the stored conversation
+	r.e = New(r.p, agents, r.e.emit)
+	first := true
+	r.c.f = func(ctx context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		if first {
+			first = false
+			return "", errors.New("no such session")
+		}
+		return talk(ctx, q, p)
+	}
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "still there?")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if last := got[len(got)-1]; last.Session != "" || !strings.Contains(last.Prompt, "You are Sonnet") || !strings.Contains(last.Prompt, "deep blue") {
+		t.Errorf("a lost session was not rebuilt: %q", last.Prompt)
+	}
+	r.e.ForgetChat()
+	r.e = New(r.p, agents, r.e.emit)
+	if len(r.e.Talk()) != 0 {
+		t.Error("/clear left the conversation")
+	}
+}
+
+// The one who is asked can ask someone else, and the answer comes back.
+func TestChainOfMessages(t *testing.T) {
+	r := setup(t)
+	step := map[string]int{}
+	var prompts []string
+	f := func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		step[q.Model]++
+		prompts = append(prompts, q.Model+"|"+q.Prompt)
+		switch q.Model {
+		case "sonnet":
+			if step[q.Model] == 1 {
+				return "I ask the lead.\n@opus: tests fail, what now?", nil
+			}
+			return "done as agreed", nil
+		case "opus":
+			if step[q.Model] == 1 {
+				return "Let me check.\n@helium: look it up\n@sonnet: wait a moment", nil
+			}
+			return "use version 2", nil
+		}
+		return "version 2 fixes it @neon: no line start", nil
+	}
+	r.c.f, r.g.f = f, f
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "fix it with the others")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if step["sonnet"] != 2 || step["opus"] != 2 || step["gemini-helium-high"] != 1 || step["gemini-4-neon-high"] != 0 {
+		t.Fatal(step)
+	}
+	all := strings.Join(prompts, "\n=====\n")
+	for _, x := range []string{"Sonnet, your colleague, writes to you", "Opus, your colleague, writes to you", "Helium replied to you:\nversion 2 fixes it", "Opus replied to you:\nuse version 2", "You lead."} {
+		if !strings.Contains(all, x) {
+			t.Errorf("missing %q", x)
+		}
+	}
+}
+
+// During /execute a model can ask the lead and continues with the answer.
+func TestAdviceInTask(t *testing.T) {
+	r := setup(t)
+	asked := false
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if strings.Contains(q.Prompt, "Neon, your colleague, writes to you") {
+			asked = true
+			if q.Edit || !strings.Contains(q.Prompt, "Task T1") || q.Dir == r.p.Dir {
+				t.Errorf("wrong advice turn: %+v", q)
+			}
+			return "name it x.txt", nil
+		}
+		return `{"ok":true}`, nil
+	}
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if strings.Contains(q.Prompt, "Opus replied to you:\nname it x.txt") {
+			put(q.Dir, "x.txt", "x")
+			return "finished", nil
+		}
+		if !strings.Contains(q.Prompt, "Sonnet will review your work") || !strings.Contains(q.Prompt, "You are Neon") {
+			t.Errorf("neon does not know the crew: %q", q.Prompt)
+		}
+		return "Not clear.\n@opus: what name?", nil
+	}
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Neon})
+	r.e.Execute()
+	if err := r.wait(); err != nil || !asked || r.read("x.txt") != "x" {
+		t.Fatal(err, asked, r.logs)
+	}
+	talk := ""
+	for _, s := range r.e.Talk() {
+		talk += s.From + ">" + s.To + ":" + s.Text + "\n"
+	}
+	if !strings.Contains(talk, "Neon>Opus:what name?") || !strings.Contains(talk, "T1: finished") {
+		t.Error(talk)
+	}
+}
+
+// A message written while the models work reaches them at the next step.
+func TestMessageWhileBusy(t *testing.T) {
+	r := setup(t)
+	var got []string
+	hold := make(chan bool)
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		got = append(got, q.Prompt)
+		if len(got) == 1 {
+			<-hold
+		}
+		return "ok", nil
+	}
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "start the work")
+	for !r.e.Busy() {
+		time.Sleep(time.Millisecond)
+	}
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "use blue instead")
+	close(hold)
+	r.wait()
+	if len(got) != 2 || !strings.Contains(got[1], "Meanwhile the user wrote to you:\nuse blue instead") {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestOverview(t *testing.T) {
+	r := setup(t)
+	r.c.f, r.g.f = worker, worker
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet}, project.Task{ID: "T2", Title: "b", Agent: agent.Helium, Deps: []string{"T1"}})
+	if o := r.e.Overview(); o.Title != "P" || o.Tasks[0].Status != "waiting" || len(o.Tasks[1].WaitsFor) != 1 {
+		t.Fatalf("%+v", o)
+	}
+	r.answer = func(*Dialog) Reply { return pick("Close") }
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []*Engine{r.e, New(r.p, r.e.Agents, r.e.emit)} { // spending survives a restart
+		o := e.Overview()
+		if o.Done != 2 || o.Tasks[0].Tokens != 2000 || o.Plan[agent.Opus] != 1000 || o.Today[agent.Sonnet] == 0 || o.Week[agent.Helium] == 0 {
+			t.Fatalf("%+v", o)
+		}
+	}
+	b, _ := os.ReadFile(r.p.PlanPath())
+	r.p.MarkDone("T1")
+	if c, _ := os.ReadFile(r.p.PlanPath()); string(c) != string(b) {
+		t.Error("a finished task was marked twice")
+	}
+}
+
+// Bigger code belongs to Neon, unless it is off the team.
+func TestNeonWritesBiggerCode(t *testing.T) {
+	r := setup(t)
+	if !strings.Contains(r.e.about(agent.Sonnet), "hand the writing to Neon") || !strings.Contains(r.e.about(agent.Neon), "You write the bigger code") {
+		t.Error("the team does not know who writes the bigger code")
+	}
+	r.p.Config.Off = []agent.Worker{agent.Neon}
+	r.e.Reload()
+	if strings.Contains(r.e.about(agent.Sonnet), "hand the writing to Neon") {
+		t.Error("work goes to Neon, who is off the team")
 	}
 }

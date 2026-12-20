@@ -29,6 +29,7 @@ type (
 	AgentMsg struct {
 		Lane  string
 		Who   agent.Worker
+		To    string // who it is written to, empty means the user
 		Event agent.Event
 	}
 	LimitsMsg struct {
@@ -100,10 +101,13 @@ type Engine struct {
 	running  map[agent.Kind]int
 	slots    map[agent.Worker][]bool // columns in use by each model
 	freed    chan struct{}
-	chat     map[agent.Worker]string
-	talk     []said               // the shared conversation
-	heard    map[agent.Worker]int // how much of it each model knows
-	told     map[agent.Worker]string
+	talk     []Said // the shared conversation
+	mem      memory
+	restored map[agent.Worker]bool // sessions from an earlier run, they may be gone
+	queue    []letter              // messages of the user written while the models worked
+	planName string
+	tasks    map[string]TaskView // live state of tasks
+	uses     []use
 	limits   map[agent.Kind]agent.Limits
 	speech   string               // a piece of the user's own text, the models answer in its language
 	used     map[agent.Worker]int // tokens used in this job
@@ -113,8 +117,8 @@ type Engine struct {
 
 func New(p *project.Project, agents map[agent.Kind]agent.Agent, emit func(any)) *Engine {
 	e := &Engine{P: p, Agents: agents, emit: emit, freed: make(chan struct{}),
-		chat: map[agent.Worker]string{}, running: map[agent.Kind]int{}, slots: map[agent.Worker][]bool{}, limits: map[agent.Kind]agent.Limits{}}
-	e.ForgetChat()
+		tasks: map[string]TaskView{}, uses: loadUsage(), running: map[agent.Kind]int{}, slots: map[agent.Worker][]bool{}, limits: map[agent.Kind]agent.Limits{}}
+	e.loadMemory()
 	e.Reload()
 	return e
 }
@@ -239,6 +243,9 @@ func (e *Engine) start(f func(context.Context) error) error {
 		e.emit(PhaseMsg{})
 		e.emit(JobDoneMsg{Err: err})
 		close(done)
+		if err != context.Canceled {
+			e.deliver()
+		}
 	}()
 	return nil
 }
@@ -258,6 +265,7 @@ func (e *Engine) Stop() <-chan struct{} {
 		close(c)
 		return c
 	}
+	e.queue = nil
 	e.cancel()
 	return e.finished
 }
@@ -326,11 +334,15 @@ func (e *Engine) release(w agent.Worker, i int) {
 }
 
 func (e *Engine) log(from, to, format string, a ...any) {
-	e.emit(LogMsg{From: from, To: to, Text: fmt.Sprintf(format, a...)})
+	text := fmt.Sprintf(format, a...)
+	e.emit(LogMsg{From: from, To: to, Text: text})
+	e.remember(Said{From: from, To: to, Text: text})
 }
 
 func (e *Engine) bad(from string, format string, a ...any) {
-	e.emit(LogMsg{From: from, Text: fmt.Sprintf(format, a...), Bad: true})
+	text := fmt.Sprintf(format, a...)
+	e.emit(LogMsg{From: from, Text: text, Bad: true})
+	e.remember(Said{From: from, Text: text, Bad: true})
 }
 
 // ask shows a dialog and waits for the answer.
@@ -385,6 +397,11 @@ type turn struct {
 	who     agent.Worker
 	role    string
 	task    string
+	id      string // task of the plan the tokens count for
+	to      string // the colleague who gets the answer, empty means the user
+	with    string // who else takes part in this step and how
+	chat    bool   // the prompt already says where the model is
+	recall  bool   // the model should know the conversation so far
 	prompt  string
 	dir     string
 	session string
@@ -422,6 +439,9 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 		}
 		req.Prompt = "Your role: " + r.Name + "\n" + r.Body + "\n\n" + req.Prompt
 	}
+	if !t.chat && t.session == "" {
+		req.Prompt += e.where(t)
+	}
 	e.mu.Lock()
 	req.Prompt += languageRule(e.speech)
 	e.mu.Unlock()
@@ -438,8 +458,8 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 		text := beforeJSON(msg.String())
 		msg.Reset()
 		if text != "" {
-			e.emit(AgentMsg{lane, t.who, agent.Event{Type: agent.EvText, Text: "\n"}})
-			e.emit(AgentMsg{lane, t.who, agent.Event{Type: agent.EvText, Text: text}})
+			e.emit(AgentMsg{lane, t.who, t.to, agent.Event{Type: agent.EvText, Text: "\n"}})
+			e.emit(AgentMsg{lane, t.who, t.to, agent.Event{Type: agent.EvText, Text: text}})
 		}
 	}
 	var waitMu sync.Mutex
@@ -470,14 +490,12 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 			}
 			ev.Detail = strings.ReplaceAll(ev.Detail, t.dir+"/", "")
 			ev.Sub = strings.ReplaceAll(ev.Sub, t.dir+"/", "")
-			e.emit(AgentMsg{lane, t.who, ev})
+			e.emit(AgentMsg{lane, t.who, t.to, ev})
 		},
 		func(ctx context.Context, p agent.PermRequest) bool {
 			return e.permit(ctx, t, p, setWait)
 		})
-	e.mu.Lock()
-	e.used[t.who] += res.Tokens
-	e.mu.Unlock()
+	e.spend(t, res.Tokens)
 	flush()
 	waitMu.Lock()
 	st.Status = Done

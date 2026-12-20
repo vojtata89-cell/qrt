@@ -50,6 +50,20 @@ func press(a *App, keys ...string) {
 			m.Code = tea.KeyRight
 		case "space":
 			m.Code, m.Text = tea.KeySpace, " "
+		case "alt+left":
+			m.Code, m.Mod = tea.KeyLeft, tea.ModAlt
+		case "alt+right":
+			m.Code, m.Mod = tea.KeyRight, tea.ModAlt
+		case "alt+c", "alt+o":
+			m.Code, m.Mod = rune(k[4]), tea.ModAlt
+		case "ctrl+y":
+			m.Code, m.Mod = 'y', tea.ModCtrl
+		case "up":
+			m.Code = tea.KeyUp
+		case "alt+up":
+			m.Code, m.Mod = tea.KeyUp, tea.ModAlt
+		case "alt+2":
+			m.Code, m.Mod = '2', tea.ModAlt
 		case "ctrl+e":
 			m.Code, m.Mod = 'e', tea.ModCtrl
 		default:
@@ -177,7 +191,7 @@ func TestColumnsAndUpdates(t *testing.T) {
 	if a.feed.scroll == 0 {
 		t.Error("the wheel did not scroll the updates")
 	}
-	a.Update(tea.MouseClickMsg{X: 5, Y: 6})
+	a.Update(tea.MouseClickMsg{X: 5, Y: 6, Button: tea.MouseLeft})
 	if a.lanes[a.focus].Who != agent.Opus {
 		t.Error("a click did not select the column")
 	}
@@ -303,5 +317,166 @@ func TestEffortPerModel(t *testing.T) {
 	press(a, "/effort opus default", "enter", "/model neon gemini-pro-orchestrator", "enter", "/effort neon high", "enter")
 	if c.Level(agent.Opus) != "default" || c.Team[agent.Neon] != "gemini-pro-orchestrator" {
 		t.Fatalf("%+v", c)
+	}
+}
+
+// find returns where a text is on the screen.
+func find(t *testing.T, a *App, s string) (x, y int) {
+	t.Helper()
+	a.View()
+	for y, l := range a.screen {
+		p := ansi.Strip(l)
+		if i := strings.Index(p, s); i >= 0 {
+			return ansi.StringWidth(p[:i]), y
+		}
+	}
+	t.Fatalf("%q is not on the screen", s)
+	return
+}
+
+func mouse(x, y int) tea.Mouse { return tea.Mouse{X: x, Y: y, Button: tea.MouseLeft} }
+
+func TestMouseSelectionCopies(t *testing.T) {
+	a := app(t)
+	for range 40 {
+		a.feed.add(&entry{from: "Neon", text: "filler"})
+	}
+	a.feed.add(&entry{from: "Opus", text: "Hello selectable world\nsecond line"})
+	x, y := find(t, a, "Hello")
+	a.Update(tea.MouseClickMsg(mouse(x, y)))
+	a.Update(tea.MouseMotionMsg(mouse(x+4, y)))
+	// a message that comes during the drag must not move the text away
+	a.feed.add(&entry{from: "Neon", text: "new message"})
+	a.View()
+	if got := a.sel.text(); got != "Hello" {
+		t.Errorf("selected %q", got)
+	}
+	// several lines without the indentation, the time and the name
+	a.Update(tea.MouseMotionMsg(mouse(x+5, y+1)))
+	if got := a.sel.text(); got != "Hello selectable world\nsecond" {
+		t.Errorf("selected %q", got)
+	}
+	n := len(a.feed.entries)
+	_, cmd := a.Update(tea.MouseReleaseMsg(mouse(x+5, y+1)))
+	if cmd == nil || a.sel.on || len(a.feed.entries) != n || !strings.Contains(screen(a), "copied 29 characters") {
+		t.Error("the release did not copy, or left a note in the updates")
+	}
+	// esc drops only the selection
+	a.input.SetValue("my draft")
+	x, y = find(t, a, "selectable")
+	a.Update(tea.MouseClickMsg(mouse(x, y)))
+	a.Update(tea.MouseMotionMsg(mouse(x+3, y)))
+	press(a, "esc")
+	if a.sel.on || a.input.Value() != "my draft" {
+		t.Error("esc did more than drop the selection")
+	}
+}
+
+func TestKeyboardCopy(t *testing.T) {
+	a := app(t)
+	a.feed.add(&entry{from: "Opus", text: "first"})
+	a.feed.add(&entry{from: "Neon", text: "second"})
+	a.note("a note of the app")
+	press(a, "alt+c")
+	if a.feed.mark == nil || a.feed.mark.text != "second" {
+		t.Fatal("the last message is not chosen")
+	}
+	exact(t, a, "copying")
+	press(a, "up", "enter")
+	if a.feed.mark != nil || !strings.Contains(screen(a), "copied 5 characters") {
+		t.Error("enter did not copy the first message")
+	}
+	press(a, "ctrl+y")
+	if !strings.Contains(screen(a), "copied 6 characters") {
+		t.Error("ctrl+y did not copy the last message of a model")
+	}
+}
+
+// It is visible who writes to whom, live and after a restart.
+func TestMessagesBetweenModels(t *testing.T) {
+	a := app(t)
+	a.feed.write("sonnet-1", agent.Sonnet, "", "I will ask.\n@helium: are you there?\n**@opus:** and you?")
+	a.feed.close("sonnet-1")
+	a.feed.write("helium-1", agent.Helium, "Sonnet", "Yes.")
+	a.feed.close("helium-1")
+	for _, x := range []string{"Sonnet → Helium   are you there?", "Sonnet → Opus     and you?", "Helium → Sonnet   Yes."} {
+		if !strings.Contains(screen(a), x) {
+			t.Errorf("missing %q in\n%s", x, screen(a))
+		}
+	}
+	a.feed = feed{}
+	a.feed.restore([]engine.Said{{From: "You", To: "Sonnet", Text: "hi"}, {From: "Sonnet", To: "You", Text: "hello"}})
+	if !strings.Contains(screen(a), "You → Sonnet") || !strings.Contains(screen(a), "hello") {
+		t.Error("the old conversation is not shown")
+	}
+}
+
+func TestMarkdown(t *testing.T) {
+	a := app(t)
+	a.feed.add(&entry{from: "Opus", text: "## Title\n**bold " + strings.Repeat("long ", 30) + "end** and `code`\n```go\nx := 1\n```\n2 ** 3 stays"})
+	s := screen(a)
+	if strings.Contains(s, "##") || strings.Contains(s, "```") || strings.Contains(s, "`code`") || !strings.Contains(s, "x := 1") || !strings.Contains(s, "2 ** 3 stays") {
+		t.Error(s)
+	}
+	exact(t, a, "markdown")
+}
+
+func TestStatus(t *testing.T) {
+	a := app(t)
+	press(a, "alt+o")
+	if !strings.Contains(screen(a), "no plan yet") {
+		t.Error("no hint without a plan")
+	}
+	a.p.SavePlan(project.Plan{Title: "Shop", Summary: "s", Tasks: []project.Task{
+		{ID: "T1", Title: "base", Agent: agent.Neon, Done: true}, {ID: "T2", Title: strings.Repeat("long name ", 20), Agent: agent.Sonnet, Deps: []string{"T1"}},
+		{ID: "T3", Title: "end", Agent: agent.Helium, Deps: []string{"T2"}}}})
+	for _, x := range []string{"Shop · 1 of 3 done", "✓ T1 base", "ready to start", "after T2", "7 days"} {
+		if !strings.Contains(screen(a), x) {
+			t.Errorf("missing %q in\n%s", x, screen(a))
+		}
+	}
+	for _, w := range []int{60, 80, 133} {
+		for _, h := range []int{16, 24, 50} {
+			a.Update(tea.WindowSizeMsg{Width: w, Height: h})
+			exact(t, a, "status")
+			if !strings.Contains(screen(a), "ctrl+c quit") {
+				t.Errorf("no way out in the footer at %d", w)
+			}
+		}
+	}
+	a.input.SetValue("draft")
+	press(a, "esc")
+	if a.status || a.input.Value() != "draft" {
+		t.Error("esc did not close just the overview")
+	}
+}
+
+func TestKeyboardNavigation(t *testing.T) {
+	a := app(t)
+	n := len(a.lanes)
+	a.focus = 0
+	press(a, "alt+right")
+	if a.focus != 1 {
+		t.Error("alt+right does not move to the next column")
+	}
+	press(a, "alt+left", "alt+left")
+	if a.focus != n-1 {
+		t.Error("alt+left does not wrap around")
+	}
+	press(a, "alt+2")
+	if a.focus != 1 {
+		t.Error("alt+2 does not pick the second column")
+	}
+	press(a, "alt+up")
+	if a.lanes[a.focus].scroll == 0 {
+		t.Error("alt+up does not scroll the column")
+	}
+}
+
+func TestNestedListIndent(t *testing.T) {
+	e := &entry{from: "Opus", text: "- list\n  - " + strings.Repeat("word ", 30)}
+	ls := e.render(80)
+	if len(ls) < 3 || !strings.HasPrefix(ansi.Strip(ls[2]), strings.Repeat(" ", feedText+4)+"word") {
+		t.Errorf("%q", ls)
 	}
 }

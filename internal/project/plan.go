@@ -199,10 +199,16 @@ func (p *Project) MarkDone(id string) error {
 	if err != nil {
 		return err
 	}
+	already := map[string]bool{}
+	if pl, err := ParsePlan(string(b)); err == nil {
+		for _, t := range pl.Tasks {
+			already[t.ID] = t.Done
+		}
+	}
 	var out []string
 	for _, l := range strings.Split(string(b), "\n") {
 		out = append(out, l)
-		if m := taskRE.FindStringSubmatch(l); m != nil && m[1] == id {
+		if m := taskRE.FindStringSubmatch(l); m != nil && m[1] == id && !already[id] {
 			out = append(out, "- status: done")
 		}
 	}

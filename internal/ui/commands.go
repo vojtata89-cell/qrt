@@ -23,6 +23,7 @@ type command struct{ name, usage, help string }
 var commands = []command{
 	{"/plan", "/plan idea", "the agents ask questions and write a plan"},
 	{"/execute", "/execute", "carries out the plan"},
+	{"/status", "/status", "tasks of the plan and spent tokens"},
 	{"/pause", "/pause", "finishes running steps and waits"},
 	{"/resume", "/resume", "continues after a pause"},
 	{"/stop", "/stop", "stops the agents"},
@@ -137,16 +138,12 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 		return nil, a.try(a.e.Plan(rest))
 	case "/execute":
 		return nil, a.try(a.e.Execute())
+	case "/status":
+		a.status, a.statusAt, a.zoom = true, 0, false
 	case "/pause":
-		if a.e.Pause() {
-			a.paused = true
-			a.note("paused, running steps finish and no new ones start")
-		}
+		a.pause()
 	case "/resume":
-		if a.e.Resume() {
-			a.paused = false
-			a.note("continuing")
-		}
+		a.resume()
 	case "/stop":
 		if a.busy() {
 			a.note("stopping")
@@ -157,6 +154,7 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 			return nil, false
 		}
 		a.e.ForgetChat()
+		a.feed = feed{}
 		a.lanes = nil
 		a.setLanes()
 		a.note("new conversation")
@@ -190,6 +188,20 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 		return nil, false
 	}
 	return nil, true
+}
+
+func (a *App) pause() {
+	if a.e.Pause() {
+		a.paused = true
+		a.note("paused, running steps finish and no new ones start")
+	}
+}
+
+func (a *App) resume() {
+	if a.e.Resume() {
+		a.paused = false
+		a.note("continuing")
+	}
 }
 
 func (a *App) try(err error) bool {
@@ -272,7 +284,7 @@ func commandList(cs []command) string {
 	for _, c := range cs {
 		fmt.Fprintf(&b, "%s%s\n", fit(c.usage, 34), c.help)
 	}
-	b.WriteString("\nText without a slash goes to the model whose column is selected. Start with @opus, @sonnet, @neon or @helium to reach a specific one, or with @all to ask everyone. The models can also write to each other, just ask them to.")
+	b.WriteString("\nKeys:\n" + keys + "\nText without a slash goes to the model whose column is selected. Start with @opus, @sonnet, @neon or @helium to reach a specific one, or with @all to ask everyone. The models also write to each other, just ask them to. You can write while they work, the message waits for the next step.")
 	return b.String()
 }
 

@@ -102,6 +102,19 @@ func (p *Project) configPath() string {
 	return filepath.Join(d, "qrt", "projects", p.key()+".json")
 }
 
+// StatePath is a file with what the app remembers about the project, such as
+// the shared conversation. It is outside the project, so agents cannot change
+// it by accident and it never gets into git.
+func (p *Project) StatePath(name string) string {
+	return strings.TrimSuffix(p.configPath(), ".json") + "." + name
+}
+
+// UsagePath is the record of spent tokens in all projects.
+func UsagePath() string {
+	d, _ := os.UserConfigDir()
+	return filepath.Join(d, "qrt", "usage.jsonl")
+}
+
 // CacheDir is where working copies of the project live.
 func (p *Project) CacheDir() string {
 	d, _ := os.UserCacheDir()
@@ -198,6 +211,9 @@ func Open(dir string) (*Project, error) {
 		if err := os.MkdirAll(filepath.Join(p.DataDir(), d), 0o755); err != nil {
 			return nil, err
 		}
+	}
+	if err := os.MkdirAll(filepath.Dir(p.configPath()), 0o700); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(p.CacheDir(), 0o700); err != nil {
 		return nil, err

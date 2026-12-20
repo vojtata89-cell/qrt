@@ -41,6 +41,9 @@ func (e *Engine) execute(ctx context.Context) error {
 	if ok, err := e.cleanTree(ctx); err != nil || !ok {
 		return err
 	}
+	e.mu.Lock()
+	e.planName, e.tasks = pl.Title, map[string]TaskView{}
+	e.mu.Unlock()
 	branch := e.P.Branch(ctx)
 	status := map[string]string{} // "", "running", "done", "failed"
 	doneN := 0
@@ -77,6 +80,7 @@ func (e *Engine) execute(ctx context.Context) error {
 				for _, d := range t.Deps {
 					if status[d] == "failed" {
 						status[t.ID] = "failed"
+						e.setTask(t.ID, "failed", t.Agent)
 						failed++
 						e.bad("qrt", "%s skipped, it was waiting for the unfinished %s", t.ID, d)
 						again = true
@@ -99,6 +103,7 @@ func (e *Engine) execute(ctx context.Context) error {
 					e.log("qrt", t.Agent.Label(), "takes over %s from %s, which %s", t.ID, planned.Label(), why)
 				}
 				status[t.ID] = "running"
+				e.setTask(t.ID, "working", t.Agent)
 				running[t.ID] = t
 				byKind[t.Agent.Kind()]++
 				go func() { results <- result{t.ID, e.task(ctx, pl, t, branch)} }()
@@ -113,6 +118,7 @@ func (e *Engine) execute(ctx context.Context) error {
 		byKind[t.Agent.Kind()]--
 		if r.err != nil {
 			status[r.id] = "failed"
+			e.setTask(r.id, "failed", t.Agent)
 			failed++
 			if ctx.Err() == nil && !errors.Is(r.err, errSkip) {
 				e.bad("qrt", "%s failed: %s", r.id, firstLine(r.err.Error()))
@@ -128,6 +134,7 @@ func (e *Engine) execute(ctx context.Context) error {
 			continue
 		}
 		status[r.id] = "done"
+		e.setTask(r.id, "done", t.Agent)
 		doneN++
 		if err := e.P.MarkDone(r.id); err != nil {
 			e.bad("qrt", "could not save the status of %s to the plan: %v", r.id, err)
@@ -234,10 +241,10 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	}()
 	brief := fmt.Sprintf("Plan: %s\n%s\n\nTask %s: %s\n%s", pl.Title, pl.Summary, t.ID, t.Title, t.Body)
 	if len(t.Files) > 0 {
-		brief += "\nSoubory: " + strings.Join(t.Files, ", ")
+		brief += "\nFiles: " + strings.Join(t.Files, ", ")
 	}
 	msg := t.ID + ": " + t.Title
-	work := turn{who: t.Agent, web: true, brief: brief, role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, edit: true,
+	work := turn{who: t.Agent, web: true, brief: brief, id: t.ID, with: e.crew(t), role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, edit: true,
 		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + simpleCommands + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
 	e.log("qrt", t.Agent.Label(), "%s", msg)
 	rounds := 0
@@ -246,6 +253,10 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		if err != nil {
 			return err
 		}
+		if res, err = e.consult(ctx, &work, res); err != nil {
+			return err
+		}
+		e.say(work.who.Label(), "", t.ID+": "+res.Text)
 		work.session = res.Session
 		changed, err := w.Commit(ctx, msg)
 		if err != nil {
@@ -253,6 +264,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		}
 		committed = changed
 		rounds++
+		e.setTask(t.ID, "in review", work.who)
 		rv, err := e.review(ctx, w, work.who, brief, res.Text, t)
 		if err != nil {
 			return err
@@ -260,6 +272,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		if len(rv.Issues) == 0 {
 			break
 		}
+		e.setTask(t.ID, "working", work.who)
 		if rounds%reviewRounds == 0 {
 			a, err := e.choose(ctx, string(e.reviewer(work.who)), fmt.Sprintf("%s did not pass review after %d rounds", t.ID, rounds),
 				"- "+agent.Clean(strings.Join(rv.Issues, "\n- ")),
@@ -274,7 +287,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 				return errSkip
 			}
 		}
-		work.prompt = "A colleague found problems in review. Fix the justified ones and briefly say why you are not fixing the rest. " + updates + "\nProblems:\n- " +
+		work.prompt = e.reviewer(work.who).Label() + " found problems in review. Fix the justified ones and briefly say why you are not fixing the rest. " + updates + "\nProblems:\n- " +
 			strings.Join(rv.Issues, "\n- ")
 		// after the second failure a stronger model takes over
 		if s := e.stronger(work.who); rounds%reviewRounds == 2 && s != work.who {
@@ -295,6 +308,19 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	return nil
 }
 
+// crew tells who takes part in a task and how to reach them.
+func (e *Engine) crew(t project.Task) string {
+	if e.alone() {
+		return "nobody, you are the only one on the team."
+	}
+	s := e.reviewer(t.Agent).Label() + " will review your work. "
+	if lead := e.config().Lead; lead != t.Agent {
+		s += lead.Label() + " leads and wrote the plan. "
+	}
+	s += "Colleagues may be working on other tasks of the plan in their own copies.\nWhen the task is unclear, or tests keep failing after your first fix, ask instead of guessing. The lead knows the plan best. " + mailHow
+	return s
+}
+
 func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worker, brief, report string, t project.Task) (review, error) {
 	diff, err := w.Diff(ctx)
 	if err != nil {
@@ -308,7 +334,8 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 	}
 	k := e.reviewer(by)
 	e.log(by.Label(), k.Label(), "please review %s", t.ID)
-	r, _, err := runJSON(ctx, e, turn{who: k, task: "Review of " + t.ID + " " + t.Title, dir: w.Dir,
+	r, _, err := runJSON(ctx, e, turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, to: by.Label(),
+		with: by.Label() + " did this task and gets your comments.",
 		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. " + simpleCommands + " " + updates + "\n\n" + brief +
 			"\n\nYour colleague reports:\n" + report + "\n\nChanges:\n" + diff +
 			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. End with a single JSON object: {\"ok\":true,\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
@@ -420,7 +447,8 @@ func (e *Engine) finalCheck(ctx context.Context, pl project.Plan) (bool, error) 
 	}
 	defer w.Remove()
 	lead := e.available(e.config().Lead)
-	v, _, err := runJSON(ctx, e, turn{who: lead, task: "Final check", dir: w.Dir,
+	v, _, err := runJSON(ctx, e, turn{who: lead, id: "final", task: "Final check for you", dir: w.Dir, recall: true,
+		with: "The whole team worked on this plan. You report to the user.",
 		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Verify that they work together and meet the goal, run the tests or the program if you can. Do not re-check every detail. Do not change anything. " + simpleCommands + " " + updates + "\n\n" + pl.Markdown() +
 			"\n\n" + e.teamText() + `
 End with a single JSON object:

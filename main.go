@@ -4,6 +4,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -37,6 +38,15 @@ func main() {
 		agent.Claude: agent.ClaudeCLI{},
 		agent.Gemini: agent.GeminiCLI{},
 	}, func(m any) { events <- m }, dir)
+	for _, x := range []struct{ bin, without string }{
+		{"claude", "Claude Code (claude) is not installed, so Opus and Sonnet cannot work. Install it and log in, or continue with /team neon helium."},
+		{"agy", "The Antigravity CLI (agy) is not installed, so Neon and Helium cannot work. Install it and log in, or continue with /team opus sonnet."},
+		{"git", "git is not installed. qrt needs it for every project."},
+	} {
+		if _, err := exec.LookPath(x.bin); err != nil {
+			app.Notes = append(app.Notes, x.without)
+		}
+	}
 	prog := tea.NewProgram(app)
 
 	// text arrives in tiny pieces, so it is sent in batches

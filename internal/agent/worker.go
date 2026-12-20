@@ -47,11 +47,11 @@ func (w Worker) Duty() string {
 	case Opus:
 		return "leads, checks the final result, hardest tasks"
 	case Neon:
-		return "heavy coding and deeper research"
+		return "writes the bigger code: new features, larger changes, whole modules; deeper research"
 	case Sonnet:
 		return "lighter tasks, small things, tests, reviews Neon"
 	}
-	return "demanding coding, web search and research"
+	return "web search and research, smaller and medium coding, tests"
 }
 
 // Reviewer returns who checks the member's work. It is always another model,
