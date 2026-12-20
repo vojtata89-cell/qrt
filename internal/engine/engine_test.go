@@ -166,17 +166,20 @@ func TestExecuteParallel(t *testing.T) {
 
 func TestReviewLoopAndSkip(t *testing.T) {
 	r := setup(t)
+	// without Opus nobody is stronger than Neon, so Neon keeps the task
+	r.p.Config.Off = []agent.Worker{agent.Opus}
+	r.e.Reload()
 	n := 0
-	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
 		n++
 		put(q.Dir, "a.txt", strings.Repeat("x", n))
 		return "ok", nil
 	}
-	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
 		put(q.Dir, "mess.txt", "a reviewer must not write")
 		return "Here: {\"ok\":false,\"issues\":[\"still wrong\"]}", nil
 	}
-	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet}, project.Task{ID: "T2", Title: "b", Agent: agent.Sonnet, Deps: []string{"T1"}})
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Neon}, project.Task{ID: "T2", Title: "b", Agent: agent.Neon, Deps: []string{"T1"}})
 	r.answer = func(d *Dialog) Reply { return pick(optSkip) }
 	r.e.Execute()
 	if r.wait() == nil || n != 3 {
@@ -763,7 +766,7 @@ func TestAdviceInTask(t *testing.T) {
 			put(q.Dir, "x.txt", "x")
 			return "finished", nil
 		}
-		if !strings.Contains(q.Prompt, "Sonnet will review your work") || !strings.Contains(q.Prompt, "You are Neon") {
+		if !strings.Contains(q.Prompt, "Opus will review your work") || !strings.Contains(q.Prompt, "You are Neon") {
 			t.Errorf("neon does not know the crew: %q", q.Prompt)
 		}
 		return "Not clear.\n@opus: what name?", nil
@@ -834,12 +837,56 @@ func TestOverview(t *testing.T) {
 // Bigger code belongs to Neon, unless it is off the team.
 func TestNeonWritesBiggerCode(t *testing.T) {
 	r := setup(t)
-	if !strings.Contains(r.e.about(agent.Sonnet), "hand the writing to Neon") || !strings.Contains(r.e.about(agent.Neon), "You write the bigger code") {
+	if !strings.Contains(r.e.about(agent.Sonnet), "hand it to Neon") || !strings.Contains(r.e.about(agent.Neon), "You write the biggest code") || !strings.Contains(r.e.about(agent.Opus), "the biggest code to Neon") {
 		t.Error("the team does not know who writes the bigger code")
 	}
 	r.p.Config.Off = []agent.Worker{agent.Neon}
 	r.e.Reload()
-	if strings.Contains(r.e.about(agent.Sonnet), "hand the writing to Neon") {
+	if strings.Contains(r.e.about(agent.Sonnet), "hand it to Neon") {
 		t.Error("work goes to Neon, who is off the team")
+	}
+}
+
+// The roles the user chose: Opus plans and approves Neon, Neon writes the
+// biggest code, Sonnet and Helium work together and check each other.
+func TestTeamRoles(t *testing.T) {
+	r := setup(t)
+	for w, x := range map[agent.Worker]string{agent.Opus: "approve it or adjust it a little", agent.Helium: "let Sonnet check it",
+		agent.Sonnet: "let Helium check it", agent.Neon: "approves what you write"} {
+		if !strings.Contains(r.e.about(w), x) {
+			t.Errorf("%s does not know its part", w)
+		}
+	}
+	for w, want := range map[agent.Worker]agent.Worker{agent.Sonnet: agent.Helium, agent.Helium: agent.Sonnet, agent.Neon: agent.Opus, agent.Opus: agent.Neon} {
+		if got := r.e.reviewer(w); got != want {
+			t.Errorf("%s is checked by %s", w, got)
+		}
+	}
+	if r.e.stronger(agent.Sonnet) != agent.Neon || r.e.stronger(agent.Helium) != agent.Neon {
+		t.Error("harder work does not go to Neon")
+	}
+	// Helium asks Sonnet for a check, at its own thinking level, kept small
+	var sonnet agent.Request
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if sonnet.Model == "" {
+			return "done\n@sonnet: check line 3", nil
+		}
+		return "thanks", nil
+	}
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		sonnet = q
+		return "fine", nil
+	}
+	r.e.Chat([]agent.Worker{agent.Helium}, "", "look it up")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sonnet.Prompt, "open only the places you are pointed to") || !strings.Contains(sonnet.Prompt, "do not forward it") {
+		t.Errorf("%q", sonnet.Prompt)
+	}
+	r.p.Config.Off = []agent.Worker{agent.Sonnet}
+	r.e.Reload()
+	if strings.Contains(r.e.about(agent.Helium), "let Sonnet check") {
+		t.Error("checks go to Sonnet, who is off the team")
 	}
 }

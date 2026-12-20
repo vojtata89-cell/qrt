@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"qrt/internal/agent"
+	"qrt/internal/project"
 )
 
 // strength orders the members from the lightest to the strongest.
@@ -154,6 +155,31 @@ func (e *Engine) emptyNote() string {
 	return s
 }
 
+// narrowCheck keeps a check from turning into reading the whole project.
+const narrowCheck = "open only the places you are pointed to, a few dozen lines around them, and search with grep instead of reading whole files. Do not go through the rest of the project, do not read the conversation file, and do not look for more work. About ten steps are enough. When something cannot be verified that way, say it is unverified. Send the verdict only back to whoever asked for the check, do not forward it to others."
+
+// checking says who checks whose work and how much.
+func checking(cfg project.Config, me agent.Worker) string {
+	s := "- A check verifies only what the work is about: " + narrowCheck + " It answers with a short verdict: what is wrong and how it should be, the rest is fine in one sentence.\n"
+	pair := map[agent.Worker]agent.Worker{agent.Sonnet: agent.Helium, agent.Helium: agent.Sonnet}
+	switch other, ok := pair[me]; {
+	case ok && cfg.On(other) && me != cfg.Lead:
+		s += "- You and " + other.Label() + " are about as good and work together on searching and smaller code. When you finish such work, let " + other.Label() +
+			" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, and when " + other.Label() + " asked you for the work.\n"
+		if cfg.On(agent.Neon) {
+			s += "- Bigger code is not for you two, hand it to Neon.\n"
+		}
+	case me == agent.Neon && me != cfg.Lead:
+		s += "- You write the biggest code and check the important things others send you. " + cfg.Lead.Label() + " approves what you write and may adjust it a little, so tell them briefly what you changed, where, and how you verified it. Do not wait for anyone else's check.\n"
+	}
+	if me == cfg.Lead {
+		s += "- You plan and decide, and give the work away: the biggest code to Neon, searching and smaller code to Sonnet and Helium, who check each other. Do not write it yourself unless the others would fail.\n" +
+			"- When Neon brings work, approve it or adjust it a little: look at the changes and the riskiest places, not at the whole project again. Send back only what really needs fixing.\n" +
+			"- Work of Sonnet and Helium comes checked by the other one, build on it. Look yourself only at what they mark as doubtful and briefly at what is about to be published.\n"
+	}
+	return s
+}
+
 // about tells a model in a conversation where it is and who is around.
 func (e *Engine) about(me agent.Worker) string {
 	cfg := e.config()
@@ -182,16 +208,9 @@ func (e *Engine) about(me agent.Worker) string {
 		} else {
 			fmt.Fprintf(&b, "- %s leads. Before bigger or unclear work, ask %s for the approach first instead of starting alone. When tests fail and your first fix does not help, go to %s as well.\n", lead, lead, lead)
 		}
-		if cfg.On(agent.Neon) {
-			if me == agent.Neon {
-				b.WriteString("- You write the bigger code for the team.\n")
-			} else {
-				b.WriteString("- Neon writes the bigger code. When something needs more than a small change, hand the writing to Neon with a clear description and check the result.\n")
-			}
-		}
+		b.WriteString(checking(cfg, me))
 		b.WriteString(`- When the user wants you to consult others or work together, really write to them, in this answer. Do not only promise it and do not decide for them.
 - Tell a colleague everything they need: what the user wants, where the code is, what is done and what exactly you want back. They may change files in the project, only one of you works at a time.
-- After a bigger change let a colleague check it before you call it done.
 - Answer simple questions and do small things alone, every message uses up the user's limit. Never claim that you talked to someone when you did not.
 `)
 	}

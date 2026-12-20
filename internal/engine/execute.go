@@ -308,6 +308,14 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	return nil
 }
 
+// approving tells the lead how to look at Neon's work: approve it, do not redo it.
+func approving(k, by agent.Worker) string {
+	if k == agent.Opus && by == agent.Neon {
+		return " You approve Neon's work: report only what really needs fixing, small polish you would like is optional and does not stop the approval."
+	}
+	return ""
+}
+
 // crew tells who takes part in a task and how to reach them.
 func (e *Engine) crew(t project.Task) string {
 	if e.alone() {
@@ -335,8 +343,8 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 	k := e.reviewer(by)
 	e.log(by.Label(), k.Label(), "please review %s", t.ID)
 	r, _, err := runJSON(ctx, e, turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, to: by.Label(),
-		with: by.Label() + " did this task and gets your comments.",
-		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. " + simpleCommands + " " + updates + "\n\n" + brief +
+		with: by.Label() + " did this task and gets your comments." + approving(k, by),
+		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. Stay with the changes below and the code they touch, do not read the rest of the project. " + simpleCommands + " " + updates + "\n\n" + brief +
 			"\n\nYour colleague reports:\n" + report + "\n\nChanges:\n" + diff +
 			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. End with a single JSON object: {\"ok\":true,\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
 		func(r review) error {

@@ -42,10 +42,10 @@ The app itself is in English. The models answer in the language you write in.
 
 | Member | Job |
 |---|---|
-| Opus | leads, asks questions, writes the plan, checks the final result, does the hardest tasks |
-| Neon | writes the bigger code, deeper research |
-| Sonnet | lighter tasks, small things, tests, reviews Neon |
-| Helium | web search and research, smaller and medium coding, tests |
+| Opus | the main planner: asks, plans, approves the work of Neon and adjusts it a little, checks the final result |
+| Neon | writes and checks the biggest code, deeper research |
+| Sonnet | with Helium: searching, smaller code, tests; checks Helium |
+| Helium | with Sonnet: web search and research, smaller code, tests; checks Sonnet |
 
 When a task fails review twice, a stronger model takes over. When an app has less than 10% of its limit left, the other one gets the work. `/team opus neon` picks who works and `/team all` brings everyone back, `/model` changes the models, `/effort helium high` how much each one thinks, `/orchestrator` the lead.
 
@@ -54,6 +54,7 @@ When a task fails review twice, a stronger model takes over. When an app has les
 - All models share one conversation. It includes planning, chat and work on tasks, so what you told Opus in `/plan` is known to Sonnet in the chat. It is kept after you close the app, `/clear` starts a new one.
 - Every model knows which app and project it is in, who is on the team, who leads and who is writing to it.
 - They write to each other, for example `Sonnet → Opus`. The one who is asked can ask someone else. During `/execute` they can ask for advice too.
+- Sonnet and Helium check each other, Opus approves what Neon writes. Checks stay small: only what the work is about.
 - Opus decides the approach for bigger work and gets called when tests keep failing.
 - You can write while they work, the message waits for the next step. `@all hello` asks everyone.
 

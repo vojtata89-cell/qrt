@@ -159,7 +159,7 @@ func (e *Engine) digest(news []Said) string {
 	for j := len(out) - 1; j >= 0; j-- {
 		b.WriteString(out[j] + "\n")
 	}
-	fmt.Fprintf(&b, "(The whole conversation is in %s, one JSON message per line. Look there before you say you do not know what was discussed.)\n", e.P.StatePath("talk.jsonl"))
+	fmt.Fprintf(&b, "(The whole conversation is in %s, one JSON message per line. Open it only when someone refers to something you do not see here, and then search it instead of reading it all.)\n", e.P.StatePath("talk.jsonl"))
 	return b.String()
 }
 

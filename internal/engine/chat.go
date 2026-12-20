@@ -13,7 +13,7 @@ import (
 
 const (
 	maxMessages = 12 // between models for one message of the user
-	maxDepth    = 2  // the one who is asked may ask someone else, but no further
+	maxDepth    = 3  // how long a chain of models asking each other can be
 )
 
 // letter is a message of the user on its way to one or more models.
@@ -138,8 +138,9 @@ func (e *Engine) converse(ctx context.Context, t talker, role, text string, left
 			}
 			*left--
 			e.say(t.who.Label(), m.to.Label(), m.text)
-			reply, err := e.converse(ctx, talker{m.to, append(append([]agent.Worker{}, t.chain...), t.who)}, "",
-				letterText(t.who, m.text, len(t.chain)+1 < maxDepth), left)
+			letter := letterText(t.who, m.text, len(t.chain)+1 < maxDepth)
+			letter += "\nIf this is a check of their work, keep it small: " + narrowCheck
+			reply, err := e.converse(ctx, talker{m.to, append(append([]agent.Worker{}, t.chain...), t.who)}, "", letter, left)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}

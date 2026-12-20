@@ -376,8 +376,8 @@ What your colleague found:
 Rules:
 - %s
 - Remaining limits: %s. When two members can do a task equally well, give it to the one with more left.
-- The main goal is to save the limit. Give Opus only a task where the others would probably fail, often none.
-- The user wants neon to write the bigger code. Give every larger coding task to neon if it is on the team, and smaller ones to helium or sonnet. Only a task too hard for neon goes to opus.
+- The main goal is to save the limit. You plan and approve, give Opus a task only where the others would probably fail, often none.
+- The user wants neon to write the biggest code: give it every larger coding task if it is on the team. Searching and smaller code go to sonnet and helium, who are about as good and check each other. Opus approves what neon writes.
 - At most %d of opus and sonnet and %d of neon and helium work at the same time. Another model then reviews every task.
 - Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Still, let whatever can run in parallel.
 - Do not plan a final verification, the app does it.

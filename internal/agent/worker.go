@@ -45,33 +45,36 @@ func (w Worker) Label() string {
 func (w Worker) Duty() string {
 	switch w {
 	case Opus:
-		return "leads, checks the final result, hardest tasks"
+		return "the main planner: plans, decides the approach, approves the work of Neon and adjusts it a little, checks the final result"
 	case Neon:
-		return "writes the bigger code: new features, larger changes, whole modules; deeper research"
+		return "writes and checks the biggest code: new features, larger changes, whole modules; deeper research"
 	case Sonnet:
-		return "lighter tasks, small things, tests, reviews Neon"
+		return "works together with Helium: searching, smaller code, tests; checks the work of Helium"
 	}
-	return "web search and research, smaller and medium coding, tests"
+	return "works together with Sonnet: web search and research, smaller code, tests; checks the work of Sonnet"
 }
 
-// Reviewer returns who checks the member's work. It is always another model,
-// and Opus is saved for the final check.
+// Reviewer returns who checks the member's work, always another model.
+// Sonnet and Helium are about as good and check each other, Opus approves
+// what Neon writes, and Neon checks the rare task of Opus.
 func (w Worker) Reviewer() Worker {
 	switch w {
-	case Opus, Helium:
+	case Opus:
 		return Neon
 	case Neon:
-		return Sonnet
+		return Opus
+	case Sonnet:
+		return Helium
 	}
-	return Helium
+	return Sonnet
 }
 
 // Stronger returns the stronger member that takes over after failures.
 func (w Worker) Stronger() Worker {
-	if w == Helium {
-		return Neon
+	if w == Neon {
+		return Opus
 	}
-	return Opus
+	return Neon
 }
 
 // Substitute returns a stand-in from the other app for a low limit or an error.
