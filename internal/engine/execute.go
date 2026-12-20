@@ -1,0 +1,472 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"qrt/internal/agent"
+	"qrt/internal/project"
+)
+
+const reviewRounds = 3
+
+var errSkip = errors.New("task skipped")
+
+// Execute carries out the project plan.
+func (e *Engine) Execute() error {
+	return e.start(func(ctx context.Context) error {
+		defer e.logSpending()
+		return e.execute(ctx)
+	})
+}
+
+func (e *Engine) logSpending() {
+	if s := e.spending(); s != "" {
+		e.log("qrt", "", "%s", s)
+	}
+}
+
+func (e *Engine) execute(ctx context.Context) error {
+	pl, err := e.P.LoadPlan()
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.speech == "" { // started without talking first, the plan is in the user's language
+		e.speech = sample(pl.Title + ". " + pl.Summary)
+	}
+	e.mu.Unlock()
+	if ok, err := e.cleanTree(ctx); err != nil || !ok {
+		return err
+	}
+	branch := e.P.Branch(ctx)
+	status := map[string]string{} // "", "running", "done", "failed"
+	doneN := 0
+	for _, t := range pl.Tasks {
+		if t.Done {
+			status[t.ID] = "done"
+			doneN++
+		}
+	}
+	if doneN == len(pl.Tasks) {
+		return errors.New("all tasks in the plan are already done")
+	}
+	phase := func() { e.emit(PhaseMsg{fmt.Sprintf("working · %d/%d tasks", doneN, len(pl.Tasks))}) }
+	phase()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		id  string
+		err error
+	}
+	results := make(chan result)
+	running := map[string]project.Task{}
+	byKind := map[agent.Kind]int{}
+	failed := 0
+	for {
+		for again := true; again; {
+			again = false
+			for _, t := range pl.Tasks {
+				if status[t.ID] != "" {
+					continue
+				}
+				ready := true
+				for _, d := range t.Deps {
+					if status[d] == "failed" {
+						status[t.ID] = "failed"
+						failed++
+						e.bad("qrt", "%s skipped, it was waiting for the unfinished %s", t.ID, d)
+						again = true
+					}
+					ready = ready && status[d] == "done"
+				}
+				if !ready || status[t.ID] != "" {
+					continue
+				}
+				planned := t.Agent
+				t.Agent = e.available(t.Agent)
+				if byKind[t.Agent.Kind()] >= e.config().Lanes[t.Agent.Kind()] || overlaps(t, running) {
+					continue
+				}
+				if t.Agent != planned {
+					why := "is near its limit"
+					if !e.on(planned) {
+						why = "is off the team"
+					}
+					e.log("qrt", t.Agent.Label(), "takes over %s from %s, which %s", t.ID, planned.Label(), why)
+				}
+				status[t.ID] = "running"
+				running[t.ID] = t
+				byKind[t.Agent.Kind()]++
+				go func() { results <- result{t.ID, e.task(ctx, pl, t, branch)} }()
+			}
+		}
+		if len(running) == 0 {
+			break
+		}
+		r := <-results
+		t := running[r.id]
+		delete(running, r.id)
+		byKind[t.Agent.Kind()]--
+		if r.err != nil {
+			status[r.id] = "failed"
+			failed++
+			if ctx.Err() == nil && !errors.Is(r.err, errSkip) {
+				e.bad("qrt", "%s failed: %s", r.id, firstLine(r.err.Error()))
+			}
+			if ctx.Err() != nil {
+				cancel()
+				for len(running) > 0 {
+					r := <-results
+					delete(running, r.id)
+				}
+				return ctx.Err()
+			}
+			continue
+		}
+		status[r.id] = "done"
+		doneN++
+		if err := e.P.MarkDone(r.id); err != nil {
+			e.bad("qrt", "could not save the status of %s to the plan: %v", r.id, err)
+		}
+		phase()
+	}
+	if failed > 0 {
+		return fmt.Errorf("not finished: %s, run /execute again after fixing it", tasks(failed))
+	}
+	again, err := e.finalCheck(ctx, pl)
+	if err != nil || !again {
+		return err
+	}
+	return e.execute(ctx)
+}
+
+func overlaps(t project.Task, running map[string]project.Task) bool {
+	for _, r := range running {
+		for _, a := range t.Files {
+			for _, b := range r.Files {
+				if a == b || strings.HasPrefix(a, strings.TrimSuffix(b, "/")+"/") || strings.HasPrefix(b, strings.TrimSuffix(a, "/")+"/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// cleanTree makes sure the project has no unfinished changes.
+func (e *Engine) cleanTree(ctx context.Context) (bool, error) {
+	d, err := e.P.Dirty(ctx)
+	if err != nil || len(d) == 0 {
+		return err == nil, err
+	}
+	a, err := e.choose(ctx, "qrt", "The project has uncommitted changes", strings.Join(d, "\n"),
+		Option{"Commit and continue", "commits all the files above"}, Option{"Cancel", "nothing will run"})
+	if err != nil || a != "Commit and continue" {
+		return false, err
+	}
+	return true, e.P.CommitAll(ctx, "State before running the plan")
+}
+
+type review struct {
+	OK     *bool    `json:"ok"`
+	Issues []string `json:"issues"`
+}
+
+const (
+	optRetry  = "Try again"
+	optOther  = "Hand it over"
+	optSkip   = "Skip the task"
+	optAccept = "Accept anyway"
+	optMore   = "Keep fixing"
+)
+
+// attempt repeats a step until it works or the user decides otherwise.
+func (e *Engine) attempt(ctx context.Context, t *turn) (agent.Result, error) {
+	for {
+		res, err := e.run(ctx, *t)
+		if err == nil || ctx.Err() != nil {
+			return res, err
+		}
+		opts := []Option{{optRetry, "continues where it stopped"}}
+		other := e.substitute(t.who)
+		if other != "" {
+			opts = append(opts, Option{optOther, other.Label() + " takes over the unfinished work"})
+		}
+		opts = append(opts, Option{optSkip, "and the tasks that depend on it"})
+		a, aerr := e.choose(ctx, string(t.who), t.who.Label()+" failed · "+t.task, agent.Clean(err.Error()), opts...)
+		if aerr != nil {
+			return res, aerr
+		}
+		switch a {
+		case optRetry:
+			if res.Session != "" {
+				t.session = res.Session
+			}
+		case optOther:
+			t.who, t.session = other, ""
+		default:
+			return res, errSkip
+		}
+	}
+}
+
+func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, branch string) (err error) {
+	w, err := e.P.NewWorktree(ctx, "task-"+t.ID)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if err != nil && !committed {
+			// unfinished work is stored too, also after /stop
+			committed, _ = w.Commit(context.Background(), t.ID+": work in progress")
+		}
+		if err != nil && committed {
+			if b, kerr := w.Keep(t.ID); kerr == nil {
+				e.log("qrt", "", "unfinished %s is kept in branch %s", t.ID, b)
+			}
+		}
+		w.Remove()
+	}()
+	brief := fmt.Sprintf("Plan: %s\n%s\n\nTask %s: %s\n%s", pl.Title, pl.Summary, t.ID, t.Title, t.Body)
+	if len(t.Files) > 0 {
+		brief += "\nSoubory: " + strings.Join(t.Files, ", ")
+	}
+	msg := t.ID + ": " + t.Title
+	work := turn{who: t.Agent, web: true, brief: brief, role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, edit: true,
+		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + simpleCommands + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
+	e.log("qrt", t.Agent.Label(), "%s", msg)
+	rounds := 0
+	for {
+		res, err := e.attempt(ctx, &work)
+		if err != nil {
+			return err
+		}
+		work.session = res.Session
+		changed, err := w.Commit(ctx, msg)
+		if err != nil {
+			return err
+		}
+		committed = changed
+		rounds++
+		rv, err := e.review(ctx, w, work.who, brief, res.Text, t)
+		if err != nil {
+			return err
+		}
+		if len(rv.Issues) == 0 {
+			break
+		}
+		if rounds%reviewRounds == 0 {
+			a, err := e.choose(ctx, string(e.reviewer(work.who)), fmt.Sprintf("%s did not pass review after %d rounds", t.ID, rounds),
+				"- "+agent.Clean(strings.Join(rv.Issues, "\n- ")),
+				Option{optMore, "3 more rounds"}, Option{optAccept, "the task counts as done"}, Option{optSkip, "and the tasks that depend on it"})
+			if err != nil {
+				return err
+			}
+			if a == optAccept {
+				break
+			}
+			if a != optMore {
+				return errSkip
+			}
+		}
+		work.prompt = "A colleague found problems in review. Fix the justified ones and briefly say why you are not fixing the rest. " + updates + "\nProblems:\n- " +
+			strings.Join(rv.Issues, "\n- ")
+		// after the second failure a stronger model takes over
+		if s := e.stronger(work.who); rounds%reviewRounds == 2 && s != work.who {
+			if s = e.available(s); s != work.who {
+				e.log(work.who.Label(), s.Label(), "%s is too hard for me, handing it over", t.ID)
+				work.who, work.session = s, ""
+			}
+		}
+	}
+	if !committed {
+		e.log("qrt", "", "%s done without file changes", t.ID)
+		return nil
+	}
+	if err := e.land(ctx, w, &work, msg, branch); err != nil {
+		return err
+	}
+	e.log("qrt", "", "%s is done and in the project", t.ID)
+	return nil
+}
+
+func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worker, brief, report string, t project.Task) (review, error) {
+	diff, err := w.Diff(ctx)
+	if err != nil {
+		return review{}, err
+	}
+	if len(diff) > 60000 {
+		diff = "The changes are too long, go through them with: git diff " + w.Base + " HEAD"
+	}
+	if diff == "" {
+		diff = "(no file changes)"
+	}
+	k := e.reviewer(by)
+	e.log(by.Label(), k.Label(), "please review %s", t.ID)
+	r, _, err := runJSON(ctx, e, turn{who: k, task: "Review of " + t.ID + " " + t.Title, dir: w.Dir,
+		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. " + simpleCommands + " " + updates + "\n\n" + brief +
+			"\n\nYour colleague reports:\n" + report + "\n\nChanges:\n" + diff +
+			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. End with a single JSON object: {\"ok\":true,\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
+		func(r review) error {
+			if r.OK == nil {
+				return errors.New("missing ok")
+			}
+			if !*r.OK && len(r.Issues) == 0 {
+				return errors.New("ok is false but issues is empty")
+			}
+			return nil
+		})
+	if rerr := w.Reset(context.Background()); rerr != nil && err == nil {
+		err = rerr
+	}
+	if ctx.Err() != nil {
+		return review{}, ctx.Err()
+	}
+	if err != nil {
+		a, aerr := e.choose(ctx, string(k), "The review of "+t.ID+" failed", agent.Clean(err.Error()),
+			Option{optRetry, ""}, Option{optAccept, "without a review by another model"}, Option{optSkip, "and the tasks that depend on it"})
+		switch {
+		case aerr != nil:
+			return review{}, aerr
+		case a == optRetry:
+			return e.review(ctx, w, by, brief, report, t)
+		case a == optAccept:
+			return review{}, nil
+		}
+		return review{}, errSkip
+	}
+	if len(r.Issues) == 0 {
+		e.log(k.Label(), by.Label(), "%s looks good", t.ID)
+	} else {
+		e.log(k.Label(), by.Label(), "%s needs changes:\n- %s", t.ID, strings.Join(r.Issues, "\n- "))
+	}
+	return r, nil
+}
+
+// land moves a finished task into the project, always one at a time.
+func (e *Engine) land(ctx context.Context, w *project.Worktree, work *turn, msg, branch string) error {
+	e.mergeMu.Lock()
+	defer e.mergeMu.Unlock()
+	conflicts, err := w.Update(ctx)
+	if err != nil {
+		return err
+	}
+	if len(conflicts) > 0 {
+		e.log("qrt", work.who.Label(), "please resolve the conflict in %s", strings.Join(conflicts, ", "))
+		work.prompt = "The same files changed in the project meanwhile and there is a conflict. Resolve it so that both your work and your colleague's stay, and remove all conflict markers. Do not commit. Files:\n- " + strings.Join(conflicts, "\n- ")
+		if _, err := e.attempt(ctx, work); err != nil {
+			return err
+		}
+		if err := w.Resolved(ctx, conflicts); err != nil {
+			return err
+		}
+	}
+	changed, err := w.Commit(ctx, msg)
+	if err != nil || !changed {
+		return err
+	}
+	if e.config().Permissions == project.PermAsk {
+		ok, err := e.approve(ctx, w, work.who, msg)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errSkip
+		}
+	}
+	for {
+		err := error(nil)
+		if b := e.P.Branch(ctx); b != branch {
+			err = fmt.Errorf("the project is now on branch %s, the plan started on %s", b, branch)
+		} else {
+			err = w.Land(ctx)
+		}
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		a, aerr := e.choose(ctx, "qrt", "Finished work cannot move into the project", agent.Clean(err.Error()),
+			Option{optRetry, "once you remove the obstacle"}, Option{optSkip, "the work stays in a branch"})
+		if aerr != nil {
+			return aerr
+		}
+		if a != optRetry {
+			return errSkip
+		}
+	}
+}
+
+type verdict struct {
+	OK     *bool          `json:"ok"`
+	Report string         `json:"report"`
+	Fixes  []project.Task `json:"fixes"`
+}
+
+// finalCheck lets the lead verify that the finished parts work together.
+// It returns true when fixes were added to the plan and should run right away.
+func (e *Engine) finalCheck(ctx context.Context, pl project.Plan) (bool, error) {
+	if len(pl.Tasks) < 2 {
+		e.log("qrt", "You", "the plan is done")
+		return false, nil
+	}
+	e.emit(PhaseMsg{"final check"})
+	w, err := e.P.NewWorktree(ctx, "final")
+	if err != nil {
+		return false, err
+	}
+	defer w.Remove()
+	lead := e.available(e.config().Lead)
+	v, _, err := runJSON(ctx, e, turn{who: lead, task: "Final check", dir: w.Dir,
+		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Verify that they work together and meet the goal, run the tests or the program if you can. Do not re-check every detail. Do not change anything. " + simpleCommands + " " + updates + "\n\n" + pl.Markdown() +
+			"\n\n" + e.teamText() + `
+End with a single JSON object:
+{"ok":true,"report":"first sentence: whether it works; then briefly how to run the result and what does not work, if anything","fixes":[{"id":"F1","title":"short name","agent":"neon","role":"","deps":[],"files":["path"],"body":"what exactly to fix and how to verify it"}]}
+Put only fixes of real problems into fixes, otherwise leave it empty. Fix ids must differ from the finished tasks.`},
+		func(v verdict) error {
+			if v.OK == nil || v.Report == "" {
+				return errors.New("missing ok or report")
+			}
+			if len(v.Fixes) == 0 {
+				return nil
+			}
+			for _, t := range v.Fixes {
+				if !e.on(t.Agent) {
+					return fmt.Errorf("%s is not on the team", t.Agent)
+				}
+			}
+			return project.Plan{Tasks: append(append([]project.Task{}, pl.Tasks...), v.Fixes...)}.Validate()
+		})
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, fmt.Errorf("the tasks are done, but the final check failed: %w", err)
+	}
+	e.log(lead.Label(), "You", "%s", v.Report)
+	if len(v.Fixes) == 0 {
+		_, err = e.choose(ctx, string(lead), "The plan is done", v.Report, Option{"Close", ""})
+		return false, err
+	}
+	body := v.Report + "\n\nSuggested fixes:"
+	for _, t := range v.Fixes {
+		body += fmt.Sprintf("\n- %s (%s)", t.Title, t.Agent.Label())
+	}
+	a, err := e.choose(ctx, string(lead), "The final check found problems", body,
+		Option{"Fix them", "the fixes join the plan and run right away"}, Option{"Leave it", "the project stays as it is"})
+	if err != nil || a != "Fix them" {
+		return false, err
+	}
+	cur, err := e.P.LoadPlan()
+	if err != nil {
+		return false, err
+	}
+	cur.Tasks = append(cur.Tasks, v.Fixes...)
+	if err := cur.Validate(); err != nil {
+		return false, err
+	}
+	return true, e.P.SavePlan(cur)
+}

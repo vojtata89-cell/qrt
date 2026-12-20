@@ -1,0 +1,635 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"qrt/internal/agent"
+	"qrt/internal/project"
+)
+
+type fake struct {
+	mu    sync.Mutex
+	f     func(ctx context.Context, r agent.Request, perm agent.OnPerm) (string, error)
+	calls []agent.Request
+	now   int
+	peak  int
+}
+
+func (f *fake) Run(ctx context.Context, r agent.Request, ev agent.OnEvent, perm agent.OnPerm) (agent.Result, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, r)
+	f.now++
+	f.peak = max(f.peak, f.now)
+	f.mu.Unlock()
+	defer func() { f.mu.Lock(); f.now--; f.mu.Unlock() }()
+	s, err := f.f(ctx, r, perm)
+	return agent.Result{Text: s, Session: "s"}, err
+}
+func (f *fake) Limits(context.Context) (agent.Limits, error) { return agent.Limits{}, nil }
+func (f *fake) Models(context.Context) ([]string, error)     { return nil, nil }
+
+type rig struct {
+	t      *testing.T
+	p      *project.Project
+	e      *Engine
+	c, g   *fake
+	done   chan error
+	mu     sync.Mutex
+	logs   []string
+	titles []string
+	answer func(*Dialog) Reply
+}
+
+func pick(label string) Reply { return Reply{Answers: [][]string{{label}}} }
+
+func setup(t *testing.T) *rig {
+	d := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(d, "cfg"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(d, "cache"))
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(d, "gitconfig"))
+	os.WriteFile(filepath.Join(d, "gitconfig"), []byte("[user]\nname=T\nemail=t@t\n[init]\ndefaultBranch=main\n"), 0o600)
+	p, err := project.Create(filepath.Join(d, "proj"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	r := &rig{t: t, p: p, c: &fake{}, g: &fake{}, done: make(chan error, 1)}
+	r.e = New(p, map[agent.Kind]agent.Agent{agent.Claude: r.c, agent.Gemini: r.g}, func(m any) {
+		switch m := m.(type) {
+		case LogMsg:
+			r.mu.Lock()
+			r.logs = append(r.logs, m.From+">"+m.To+": "+m.Text)
+			r.mu.Unlock()
+		case DialogMsg:
+			r.mu.Lock()
+			r.titles = append(r.titles, m.D.Title)
+			f := r.answer
+			r.mu.Unlock()
+			if f != nil {
+				go m.D.Answer(f(m.D))
+			}
+		case JobDoneMsg:
+			r.done <- m.Err
+		}
+	})
+	return r
+}
+
+func (r *rig) wait() error {
+	r.t.Helper()
+	select {
+	case err := <-r.done:
+		return err
+	case <-time.After(20 * time.Second):
+		r.t.Fatal("the job did not end")
+		return nil
+	}
+}
+
+func (r *rig) plan(ts ...project.Task) {
+	if err := r.p.SavePlan(project.Plan{Title: "P", Summary: "s", Tasks: ts}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rig) read(name string) string {
+	b, _ := os.ReadFile(filepath.Join(r.p.Dir, name))
+	return string(b)
+}
+
+func put(dir, name, s string) { os.WriteFile(filepath.Join(dir, name), []byte(s), 0o644) }
+
+// worker writes a file for its task and approves reviews.
+func worker(ctx context.Context, r agent.Request, _ agent.OnPerm) (string, error) {
+	if !r.Edit {
+		return `{"ok":true,"issues":[],"report":"it works"}`, nil
+	}
+	for _, id := range []string{"T1", "T2", "T3"} {
+		if strings.Contains(r.Prompt, "Task "+id) {
+			put(r.Dir, id+".txt", id)
+		}
+	}
+	time.Sleep(150 * time.Millisecond)
+	return "done", nil
+}
+
+func TestExecuteParallel(t *testing.T) {
+	r := setup(t)
+	r.c.f, r.g.f = worker, worker
+	r.p.Config.Lanes = map[agent.Kind]int{agent.Claude: 2, agent.Gemini: 1}
+	r.e.Reload()
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet}, project.Task{ID: "T2", Title: "b", Agent: agent.Sonnet},
+		project.Task{ID: "T3", Title: "c", Agent: agent.Helium, Deps: []string{"T1", "T2"}})
+	r.answer = func(*Dialog) Reply { return pick("Close") }
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err, r.logs)
+	}
+	if r.read("T1.txt") != "T1" || r.read("T2.txt") != "T2" || r.read("T3.txt") != "T3" {
+		t.Fatal("files are missing", r.logs)
+	}
+	if r.c.peak != 2 {
+		t.Fatalf("%d ran at once", r.c.peak)
+	}
+	pl, _ := r.p.LoadPlan()
+	for _, x := range pl.Tasks {
+		if !x.Done {
+			t.Fatal(x.ID, "is not done")
+		}
+	}
+	if d, _ := r.p.Dirty(context.Background()); len(d) > 0 {
+		t.Fatal(d)
+	}
+	if l, _ := project.Git(context.Background(), r.p.Dir, "worktree", "list"); strings.Count(l, "\n") != 1 {
+		t.Fatal(l)
+	}
+	if r.e.Execute(); r.wait() == nil {
+		t.Fatal("a finished plan ran again")
+	}
+}
+
+func TestReviewLoopAndSkip(t *testing.T) {
+	r := setup(t)
+	n := 0
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		n++
+		put(q.Dir, "a.txt", strings.Repeat("x", n))
+		return "ok", nil
+	}
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		put(q.Dir, "mess.txt", "a reviewer must not write")
+		return "Here: {\"ok\":false,\"issues\":[\"still wrong\"]}", nil
+	}
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet}, project.Task{ID: "T2", Title: "b", Agent: agent.Sonnet, Deps: []string{"T1"}})
+	r.answer = func(d *Dialog) Reply { return pick(optSkip) }
+	r.e.Execute()
+	if r.wait() == nil || n != 3 {
+		t.Fatalf("%d rounds, %v", n, r.logs)
+	}
+	if r.read("a.txt") != "" {
+		t.Fatal("unapproved work is in the project")
+	}
+	s, err := project.Git(context.Background(), r.p.Dir, "ls-tree", "--name-only", "qrt/T1-1")
+	if err != nil || strings.TrimSpace(s) != "a.txt" {
+		t.Fatal(s, err)
+	}
+}
+
+func TestErrorHandover(t *testing.T) {
+	r := setup(t)
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if q.Edit {
+			return "", errors.New("limit reached")
+		}
+		return `{"ok":true}`, nil
+	}
+	r.g.f = worker
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet})
+	r.answer = func(*Dialog) Reply { return pick(optOther) }
+	r.e.Execute()
+	if err := r.wait(); err != nil || r.read("T1.txt") != "T1" {
+		t.Fatal(err, r.logs)
+	}
+}
+
+func TestAskModeRejects(t *testing.T) {
+	r := setup(t)
+	r.c.f, r.g.f = worker, worker
+	r.p.Config.Permissions = project.PermAsk
+	r.e.Reload()
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Helium})
+	r.answer = func(d *Dialog) Reply {
+		if !strings.Contains(d.Body, "+T1") {
+			t.Errorf("the dialog does not show the changes: %q", d.Body)
+		}
+		return pick("Reject")
+	}
+	r.e.Execute()
+	if r.wait() == nil || r.read("T1.txt") != "" {
+		t.Fatal("a rejected change went through")
+	}
+	// a chat with Gemini lands only after approval
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if q.Dir == r.p.Dir {
+			t.Error("Gemini runs directly in the project")
+		}
+		put(q.Dir, "chat.txt", "ahoj")
+		return "ok", nil
+	}
+	r.answer = func(*Dialog) Reply { return pick("Accept") }
+	r.e.Chat([]agent.Worker{agent.Neon}, "", "do it")
+	if err := r.wait(); err != nil || r.read("chat.txt") != "ahoj" {
+		t.Fatal(err)
+	}
+}
+
+func TestPermissions(t *testing.T) {
+	r := setup(t)
+	asked := 0
+	r.answer = func(*Dialog) Reply { asked++; return pick(optAlways) }
+	check := func(edit bool, p agent.PermRequest) bool {
+		return r.e.permit(context.Background(), turn{who: agent.Sonnet, edit: edit}, p, func(int) {})
+	}
+	cmd := agent.PermRequest{Kind: agent.PermCommand, Detail: "npm test"}
+	if !check(true, cmd) || !check(true, cmd) || asked != 1 {
+		t.Fatal("always allow does not hold", asked)
+	}
+	if check(false, agent.PermRequest{Kind: agent.PermEdit}) || asked != 1 {
+		t.Fatal("a review could write")
+	}
+	if !check(false, agent.PermRequest{Kind: agent.PermRead}) || asked != 1 {
+		t.Fatal("reading asked")
+	}
+	r.answer = func(*Dialog) Reply { return Reply{Action: "cancel"} }
+	if check(true, agent.PermRequest{Kind: agent.PermCommand, Detail: "rm x"}) {
+		t.Fatal("esc allowed a command")
+	}
+}
+
+func TestPlanFlow(t *testing.T) {
+	r := setup(t)
+	lead := 0
+	r.c.f = func(_ context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		switch {
+		case strings.HasPrefix(q.Prompt, "Write the plan"), strings.HasPrefix(q.Prompt, "Your colleague has comments"):
+			if !strings.Contains(q.Prompt, "blue") && strings.HasPrefix(q.Prompt, "Write") {
+				t.Error("the plan does not know the answers")
+			}
+			return `{"title":"Thing","summary":"s","tasks":[{"id":"T1","title":"a","agent":"helium","body":"b"}]}`, nil
+		case q.Edit || strings.HasPrefix(q.Prompt, "Review your"):
+			return worker(nil, q, p)
+		}
+		lead++
+		if lead == 1 {
+			return "nonsense without json", nil
+		}
+		if lead <= 3 {
+			return `{"understanding":"u","conflicts":["web or app"],"questions":[{"text":"colour?","options":[{"label":"blue"}]}]}`, nil
+		}
+		return `{"understanding":"u","questions":[],"clear":true}`, nil
+	}
+	r.g.f = func(ctx context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		if q.Edit {
+			return worker(ctx, q, p)
+		}
+		if strings.HasPrefix(q.Prompt, "Review your colleague's work") {
+			return `{"ok":true}`, nil
+		}
+		if strings.HasPrefix(q.Prompt, "Check your colleague's plan") {
+			return `{"ok":false,"issues":["a test is missing"]}`, nil
+		}
+		return `{"understanding":"g","findings":["found it"],"questions":[]}`, nil
+	}
+	r.answer = func(d *Dialog) Reply {
+		if d.Planning {
+			if !strings.Contains(d.Body, "web or app") {
+				t.Error("the dialog does not show the conflict")
+			}
+			return pick("blue")
+		}
+		return pick("Run it")
+	}
+	r.e.Plan("make a thing")
+	if err := r.wait(); err != nil {
+		t.Fatal(err, r.logs)
+	}
+	if r.read("T1.txt") != "T1" || lead != 4 {
+		t.Fatal(lead, r.logs, r.titles)
+	}
+}
+
+func TestStopDuringQuestions(t *testing.T) {
+	r := setup(t)
+	block := func(ctx context.Context, _ agent.Request, _ agent.OnPerm) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	r.g.f = block
+	r.c.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) {
+		return `{"understanding":"u","questions":[{"text":"q"}]}`, nil
+	}
+	r.answer = func(*Dialog) Reply { return Reply{Action: "cancel"} }
+	r.e.Plan("x")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if r.g.now != 0 {
+		t.Fatal("research is still running")
+	}
+	r.c.f = block
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "x")
+	if r.e.Chat([]agent.Worker{agent.Sonnet}, "", "y") != ErrBusy {
+		t.Fatal("two jobs run at once")
+	}
+	<-r.e.Stop()
+	if !errors.Is(r.wait(), context.Canceled) || r.e.Busy() {
+		t.Fatal("it did not stop")
+	}
+}
+
+func TestStopKeepsWork(t *testing.T) {
+	r := setup(t)
+	started := make(chan bool)
+	r.c.f = func(ctx context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		put(q.Dir, "half.txt", "half")
+		close(started)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet})
+	r.e.Execute()
+	<-started
+	<-r.e.Stop()
+	r.wait()
+	if s, _ := project.Git(context.Background(), r.p.Dir, "show", "qrt/T1-1:half.txt"); s != "half" {
+		t.Fatalf("%q %v", s, r.logs)
+	}
+}
+
+func TestPause(t *testing.T) {
+	r := setup(t)
+	r.c.f, r.g.f = worker, worker
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet})
+	r.e.Execute()
+	if !r.e.Pause() {
+		t.Fatal("cannot pause")
+	}
+	select {
+	case <-r.done:
+		t.Fatal("it finished despite the pause")
+	case <-time.After(700 * time.Millisecond):
+	}
+	r.e.Resume()
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConflictBetweenTasks(t *testing.T) {
+	r := setup(t)
+	gate := make(chan bool)
+	edit := func(name string) func(context.Context, agent.Request, agent.OnPerm) (string, error) {
+		first := true
+		return func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+			if !q.Edit {
+				return `{"ok":true,"report":"it works"}`, nil
+			}
+			if strings.Contains(q.Prompt, "there is a conflict") {
+				put(q.Dir, "a.txt", "oba\n")
+				return "ok", nil
+			}
+			put(q.Dir, "a.txt", name+"\n")
+			if first {
+				first = false
+				select {
+				case gate <- true:
+				case <-gate:
+				}
+			}
+			return "ok", nil
+		}
+	}
+	r.c.f, r.g.f = edit("claude"), edit("gemini")
+	r.answer = func(*Dialog) Reply { return pick("Close") }
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet}, project.Task{ID: "T2", Title: "b", Agent: agent.Helium})
+	r.e.Execute()
+	if err := r.wait(); err != nil || r.read("a.txt") != "oba\n" {
+		t.Fatal(err, r.read("a.txt"), r.logs)
+	}
+}
+
+func TestDirtyTree(t *testing.T) {
+	r := setup(t)
+	r.c.f, r.g.f = worker, worker
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet})
+	put(r.p.Dir, "mine.txt", "x")
+	r.answer = func(*Dialog) Reply { return pick("Cancel") }
+	r.e.Execute()
+	r.wait()
+	if len(r.c.calls) != 0 {
+		t.Fatal("it ran even after cancelling")
+	}
+}
+
+// After two failures a stronger model takes the task over with the full brief,
+// and the final check can add fixes.
+func TestEscalationAndFixes(t *testing.T) {
+	r := setup(t)
+	var mu sync.Mutex
+	var who []string
+	finals := 0
+	f := func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case q.Edit:
+			who = append(who, q.Model)
+			if !strings.Contains(q.Prompt, "Task ") && q.Session == "" {
+				t.Error("the new agent does not know the task: " + q.Prompt)
+			}
+			name := "a.txt"
+			if strings.Contains(q.Prompt, "Task F1") {
+				name = "fix.txt"
+			}
+			put(q.Dir, name, q.Model)
+			return "ok", nil
+		case strings.HasPrefix(q.Prompt, "All tasks"):
+			if q.Model != "opus" {
+				t.Error("the final check is done by " + q.Model)
+			}
+			if finals++; finals == 1 {
+				return `{"ok":false,"report":"something is missing","fixes":[{"id":"F1","title":"fix","agent":"neon","body":"b"}]}`, nil
+			}
+			return `{"ok":true,"report":"it works"}`, nil
+		case strings.Contains(q.Prompt, "+gemini-helium-high"):
+			return `{"ok":false,"issues":["wrong"]}`, nil
+		}
+		return `{"ok":true}`, nil
+	}
+	r.c.f, r.g.f = f, f
+	r.answer = func(d *Dialog) Reply { return pick(d.Questions[0].Options[0].Label) }
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Helium}, project.Task{ID: "T2", Title: "b", Agent: agent.Helium, Done: true})
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err, r.logs)
+	}
+	want := "gemini-helium-high gemini-helium-high gemini-4-neon-high gemini-4-neon-high"
+	if got := strings.Join(who, " "); got != want || r.read("a.txt") != "gemini-4-neon-high" || r.read("fix.txt") == "" {
+		t.Fatalf("%s\n%v", got, r.logs)
+	}
+}
+
+func TestLimitRouting(t *testing.T) {
+	r := setup(t)
+	full := agent.Limits{Week: agent.Window{Known: true, Used: 0.95, Reset: time.Now().Add(time.Hour)}}
+	r.e.SetLimits(agent.Claude, full)
+	if r.e.available(agent.Opus) != agent.Neon || r.e.available(agent.Sonnet) != agent.Helium || r.e.available(agent.Neon) != agent.Neon {
+		t.Fatal("exhausted Claude was not replaced")
+	}
+	r.e.SetLimits(agent.Gemini, full)
+	if r.e.available(agent.Opus) != agent.Opus {
+		t.Fatal("replaced although both limits are used up")
+	}
+	full.Week.Reset = time.Now().Add(-time.Minute)
+	r.e.SetLimits(agent.Claude, full)
+	if r.e.available(agent.Neon) != agent.Sonnet {
+		t.Fatal("a reset limit was not noticed")
+	}
+}
+
+func TestBeforeJSON(t *testing.T) {
+	for in, want := range map[string]string{
+		"I checked `a.py`.\n{\"understanding\":\"x\"}": "I checked `a.py`.",
+		"Done.\n```json\n{\"ok\":true}\n```":           "Done.",
+		"{\n  \"ok\": true}":                           "",
+		"The {name} field is empty.":                   "The {name} field is empty.",
+	} {
+		if got := beforeJSON(in); got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+// Everyone answers in the user's language, also in tasks and reviews.
+func TestUserLanguage(t *testing.T) {
+	r := setup(t)
+	r.c.f, r.g.f = worker, worker
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "ahoj, co umi tenhle projekt")
+	r.wait()
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "ok")
+	r.wait()
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Helium})
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	calls := append(r.c.calls, r.g.calls...)
+	if len(calls) != 4 {
+		t.Fatalf("%d calls", len(calls))
+	}
+	for _, c := range calls {
+		if !strings.Contains(c.Prompt, `the user wrote: "ahoj, co umi tenhle projekt"`) {
+			t.Errorf("the language is missing in %q", c.Prompt)
+		}
+	}
+}
+
+// Models in a conversation know the team, can write to each other and see
+// what was said without them.
+func TestConversation(t *testing.T) {
+	r := setup(t)
+	r.e.Help = "/team opus neon"
+	var sonnet, helium []string
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		sonnet = append(sonnet, q.Prompt)
+		if len(sonnet) == 1 {
+			return "I will ask.\n\n@helium: are you there?\nsecond line\n**@sonnet:** to myself", nil
+		}
+		return "Helium is here.", nil
+	}
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		helium = append(helium, q.Prompt)
+		return "yes, hello @opus: nobody", nil
+	}
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "try talking to helium please")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sonnet) != 2 || len(helium) != 1 {
+		t.Fatalf("sonnet %d, helium %d turns", len(sonnet), len(helium))
+	}
+	for _, x := range []string{"You are Sonnet", "/team opus neon", "@helium: your message", "The message for you:\ntry talking"} {
+		if !strings.Contains(sonnet[0], x) {
+			t.Errorf("the introduction misses %q", x)
+		}
+	}
+	if !strings.Contains(helium[0], "Sonnet writes to you:\nare you there?\nsecond line") || !strings.Contains(helium[0], "[the user to Sonnet] try talking") {
+		t.Errorf("helium got %q", helium[0])
+	}
+	if !strings.Contains(sonnet[1], "Helium replied:\nyes, hello") || strings.Contains(sonnet[1], "You are Sonnet") {
+		t.Errorf("sonnet got %q", sonnet[1])
+	}
+	r.e.Chat([]agent.Worker{agent.Sonnet, agent.Helium}, "", "hello to all of you")
+	r.wait()
+	if !strings.Contains(helium[1], "[Sonnet to the user] Helium is here.") || strings.Contains(helium[1], "You are Helium") {
+		t.Errorf("helium got %q", helium[1])
+	}
+	// after the team changes everyone is told again
+	r.p.Config.Off = []agent.Worker{agent.Helium}
+	r.e.Reload()
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "and now what is new")
+	r.wait()
+	if last := sonnet[len(sonnet)-1]; !strings.Contains(last, "off the team") {
+		t.Errorf("sonnet got %q", last)
+	}
+	if _, mail := r.e.messages(agent.Sonnet, "@helium: hi"); len(mail) != 0 {
+		t.Error("a message went to someone off the team")
+	}
+}
+
+func TestMessagesEnd(t *testing.T) {
+	r := setup(t)
+	r.c.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) { return "@neon: again", nil }
+	r.g.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) { return "ok", nil }
+	r.e.Chat([]agent.Worker{agent.Opus}, "", "talk forever")
+	if err := r.wait(); err != nil || len(r.g.calls) != maxMessages {
+		t.Fatal(err, len(r.g.calls))
+	}
+}
+
+func TestSmallTeams(t *testing.T) {
+	r := setup(t)
+	r.p.Config.Off = []agent.Worker{agent.Sonnet, agent.Helium}
+	r.e.Reload()
+	for _, w := range agent.Workers {
+		for _, got := range []agent.Worker{r.e.available(w), r.e.reviewer(w), r.e.stronger(w)} {
+			if got != agent.Opus && got != agent.Neon {
+				t.Errorf("%s leads to %s", w, got)
+			}
+		}
+	}
+	if r.e.reviewer(agent.Opus) != agent.Neon || r.e.reviewer(agent.Neon) != agent.Opus || r.e.stronger(agent.Neon) != agent.Opus {
+		t.Error("two members do not check each other")
+	}
+	// Opus alone does everything, also tasks planned for others
+	r.p.Config.Off = []agent.Worker{agent.Sonnet, agent.Helium, agent.Neon}
+	r.e.Reload()
+	r.c.f = func(ctx context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		switch {
+		case strings.HasPrefix(q.Prompt, "You help the user"), strings.HasPrefix(q.Prompt, "The user's answers"):
+			if strings.Contains(q.Prompt, "reports:") {
+				t.Error("a colleague reports although there is none")
+			}
+			return `{"understanding":"u","questions":[{"text":"q"}]}`, nil
+		case strings.HasPrefix(q.Prompt, "Write the plan"):
+			return `{"title":"x","summary":"s","tasks":[{"id":"T1","title":"a","agent":"opus","body":"b"}]}`, nil
+		}
+		return worker(ctx, q, p)
+	}
+	round := 0
+	r.answer = func(d *Dialog) Reply {
+		if d.Planning {
+			if round++; round == 2 {
+				return Reply{Action: "execute"}
+			}
+			return pick("a")
+		}
+		return pick(d.Questions[0].Options[0].Label)
+	}
+	r.e.Plan("make a thing alone")
+	if err := r.wait(); err != nil || r.read("T1.txt") != "T1" || len(r.g.calls) != 0 {
+		t.Fatal(err, len(r.g.calls), r.logs)
+	}
+	r.plan(project.Task{ID: "T2", Title: "b", Agent: agent.Helium})
+	r.e.Execute()
+	if err := r.wait(); err != nil || r.read("T2.txt") != "T2" || len(r.g.calls) != 0 {
+		t.Fatal(err, r.logs)
+	}
+}

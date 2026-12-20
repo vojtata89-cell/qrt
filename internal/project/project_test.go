@@ -1,0 +1,259 @@
+package project
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"qrt/internal/agent"
+)
+
+func TestPlanRoundTrip(t *testing.T) {
+	in := Plan{Title: "Thing", Summary: "summary\n## heading", Tasks: []Task{
+		{ID: "T1", Title: "base", Agent: agent.Opus, Files: []string{"a.go"}, Body: "text\n- point: x"},
+		{ID: "T2", Title: "rest", Agent: agent.Neon, Role: "tester", Deps: []string{"T1"}, Done: true, Body: "- bullet: first"}}}
+	out, err := ParsePlan(in.Markdown())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Summary = "summary\n### heading"
+	if !reflect.DeepEqual(in, out) {
+		t.Fatalf("\n%+v\n%+v", in, out)
+	}
+}
+
+func TestPlanErrors(t *testing.T) {
+	for _, s := range []string{
+		"# x\n",
+		"# x\n## T1: a\n- agent: nobody\n",
+		"# x\n## T1: a\n- agent: claude\n- depends on: T9\n",
+		"# x\n## T1: a\n- agent: claude\n- depends on: T2\n## T2: b\n- agent: gemini\n- depends on: T1\n",
+		"# x\n## T1: a\n- agent: claude\n## T1: b\n- agent: claude\n",
+	} {
+		if _, err := ParsePlan(s); err == nil {
+			t.Errorf("passed: %q", s)
+		}
+	}
+}
+
+func TestAllowed(t *testing.T) {
+	c := Config{Permissions: PermEdit, Allow: []string{"go test", "make && ls"}}
+	for cmd, want := range map[string]bool{
+		"go test ./...": true, "go test": true, "make && ls": true, "go tester": false,
+		"go test; rm -rf x": false, "go test $(rm x)": false, "go test\nrm x": false, "rm x": false, "go test > /etc/x": false,
+		"ls -la && python3 --version 2>&1 || true": true, "go test ./... 2>&1 | tail -5": true, "git status --short": true,
+		"ls; rm x": false, "git diff --output=x": false, "cat a > b": false, "cat a 2>/dev/null": true, "ls & rm x": false,
+		"echo a\nrm x": false, "git push": false,
+		`find . -name "*.py"`: true, "find . -delete": false, `find . "-delete"`: false, `git diff --out"put=x"`: false,
+		`grep "a" x; rm y`: false, `"rm" x`: false, "cat a 2>/dev/null; ls": true, "ls >/dev/null&rm x": false, "ls 2>&1|tail": true, "./x --version": false, "cat a 2>/dev/nullx": false, "": false,
+	} {
+		if c.Allowed(cmd) != want {
+			t.Errorf("%q: expected %v", cmd, want)
+		}
+	}
+}
+
+func TestSimilar(t *testing.T) {
+	c := Config{Permissions: PermEdit}
+	for cmd, want := range map[string]string{
+		"python3 -m unittest -v 2>&1 | tail -3": "python3 -m unittest", "go test ./...": "go test", "npm run build": "npm run build",
+		"python3 cli.py 1 C": "python3 cli.py", "python3 -c x": "", "python3 -B a.py x": "python3 -B a.py", "python3 -B -c x": "", "python3 -B": "", `python3 -c "import x"`: "", "python3 -W error -m unittest -v": "python3 -W error -m unittest", "rm -r a": "", "bash x.sh": "", "go test $(x)": "", "make": "",
+	} {
+		if got := strings.Join(c.Similar(cmd), "+"); got != want {
+			t.Errorf("%q: %q", cmd, got)
+		}
+	}
+	c.Permissions = PermAsk
+	if c.Allowed("ls") {
+		t.Error("ask mode allowed ls")
+	}
+}
+
+func TestJunkNotCommitted(t *testing.T) {
+	p := env(t)
+	ctx := context.Background()
+	w, _ := p.NewWorktree(ctx, "t")
+	write(t, w.Dir, "a.py", "x")
+	write(t, w.Dir, "__pycache__/a.pyc", "x")
+	w.Commit(ctx, "a")
+	s, _ := Git(ctx, w.Dir, "ls-tree", "-r", "--name-only", "HEAD")
+	if s != "a.py\n" {
+		t.Fatal(s)
+	}
+}
+
+// env separates settings, cache and git from the real user.
+func env(t *testing.T) *Project {
+	t.Helper()
+	d := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(d, "cfg"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(d, "cache"))
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(d, "gitconfig"))
+	os.WriteFile(filepath.Join(d, "gitconfig"), []byte("[user]\nname=T\nemail=t@t\n[init]\ndefaultBranch=main\n"), 0o600)
+	p, err := Create(filepath.Join(d, "proj"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
+func write(t *testing.T, dir, name, s string) {
+	t.Helper()
+	os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(dir, name string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, name))
+	return string(b)
+}
+
+func TestWorktreeConflict(t *testing.T) {
+	p := env(t)
+	ctx := context.Background()
+	write(t, p.Dir, "a.txt", "start\n")
+	if err := p.CommitAll(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	w1, err := p.NewWorktree(ctx, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, _ := p.NewWorktree(ctx, "t2")
+	write(t, w1.Dir, "a.txt", "one\n")
+	write(t, w1.Dir, ".qrt/plan.md", "forged")
+	write(t, w2.Dir, "a.txt", "two\n")
+	for _, w := range []*Worktree{w1, w2} {
+		if ok, err := w.Commit(ctx, "change"); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	if f, err := w1.Update(ctx); len(f) != 0 || err != nil {
+		t.Fatal(f, err)
+	}
+	if err := w1.Land(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if read(p.Dir, ".qrt/plan.md") != "" {
+		t.Fatal("an agent changed .qrt")
+	}
+	f, err := w2.Update(ctx)
+	if err != nil || len(f) != 1 || f[0] != "a.txt" {
+		t.Fatal(f, err)
+	}
+	if w2.Resolved(ctx, f) == nil {
+		t.Fatal("an unresolved conflict passed")
+	}
+	write(t, w2.Dir, "a.txt", "one and two\n")
+	if err := w2.Resolved(ctx, f); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := w2.Commit(ctx, "second"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := w2.Land(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if read(p.Dir, "a.txt") != "one and two\n" {
+		t.Fatal(read(p.Dir, "a.txt"))
+	}
+	log, _ := Git(ctx, p.Dir, "log", "--merges", "--oneline")
+	if log != "" {
+		t.Fatal("history is not linear: " + log)
+	}
+	b, err := w2.Keep("T2")
+	if err != nil || b != "qrt/T2-1" {
+		t.Fatal(b, err)
+	}
+	w1.Remove()
+	w2.Remove()
+	if l, _ := Git(ctx, p.Dir, "worktree", "list"); strings.Count(l, "\n") != 1 {
+		t.Fatal(l)
+	}
+}
+
+func TestLandKeepsUserFiles(t *testing.T) {
+	p := env(t)
+	ctx := context.Background()
+	w, _ := p.NewWorktree(ctx, "t")
+	write(t, w.Dir, "n.txt", "agent")
+	w.Commit(ctx, "n")
+	write(t, p.Dir, "n.txt", "mine")
+	if w.Land(ctx) == nil || read(p.Dir, "n.txt") != "mine" {
+		t.Fatal("overwrote the user's file")
+	}
+}
+
+func TestLockAndDocs(t *testing.T) {
+	p := env(t)
+	if _, err := Open(p.Dir); err == nil {
+		t.Fatal("the project opened twice")
+	}
+	if _, err := p.CreateDoc("roles", "../x", "a"); err == nil {
+		t.Fatal("a path passed as a name")
+	}
+	if _, err := p.CreateDoc("roles", "tester", "Look for bugs."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CreateDoc("roles", "tester", "other"); err == nil {
+		t.Fatal("the role was overwritten")
+	}
+	r, ok := p.Role("tester")
+	if !ok || r.Body != "Look for bugs." {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// Plans and settings written by the first, Czech version still open.
+func TestOldCzechFiles(t *testing.T) {
+	pl, err := ParsePlan("# x\n## T1: a\n- agent: claude\n- stav: hotovo\n## T2: b\n- agent: gemini\n- závisí: T1\n- soubory: a.go\n")
+	if err != nil || !pl.Tasks[0].Done || pl.Tasks[0].Agent != agent.Sonnet || pl.Tasks[1].Deps[0] != "T1" || pl.Tasks[1].Files[0] != "a.go" {
+		t.Fatalf("%+v %v", pl, err)
+	}
+	p := env(t)
+	for old, want := range map[Permissions]Permissions{"ptat": PermAsk, "upravovat": PermEdit, "vse": PermAll} {
+		p.Config.Permissions, p.Config.Lead = old, "claude"
+		p.fix()
+		if p.Config.Permissions != want || p.Config.Lead != agent.Opus {
+			t.Errorf("%s became %s", old, p.Config.Permissions)
+		}
+	}
+}
+
+// A project from the first version, with the old data folder, still opens.
+func TestOldDataFolder(t *testing.T) {
+	p := env(t)
+	write(t, p.Dir, ".qrt/plan.md", "# x\n## T1: a\n- agent: sonnet\n")
+	p.Close()
+	if err := os.Rename(filepath.Join(p.Dir, ".qrt"), filepath.Join(p.Dir, ".bridge")); err != nil {
+		t.Fatal(err)
+	}
+	q, err := Open(p.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if _, err := q.LoadPlan(); err != nil || read(q.Dir, ".bridge/plan.md") != "" {
+		t.Fatal("the old folder was not moved", err)
+	}
+}
+
+func TestOldEffort(t *testing.T) {
+	p := env(t)
+	write(t, filepath.Dir(p.configPath()), filepath.Base(p.configPath()), `{"effort":"high","lead":"opus"}`)
+	p.Close()
+	q, err := Open(p.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if q.Config.Efforts[agent.Opus] != "high" || q.Config.Efforts[agent.Sonnet] != "high" {
+		t.Fatalf("%+v", q.Config)
+	}
+}

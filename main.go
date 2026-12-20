@@ -1,0 +1,68 @@
+// qrt connects Claude Code and the Antigravity CLI in one terminal.
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"qrt/internal/agent"
+	"qrt/internal/project"
+	"qrt/internal/ui"
+)
+
+func main() {
+	if len(os.Args) > 2 || (len(os.Args) == 2 && (os.Args[1] == "-h" || os.Args[1] == "--help")) {
+		fmt.Println("Usage: qrt [project folder]\n\nWithout a folder it opens the project in the current folder, if there is one.")
+		return
+	}
+	dir := ""
+	if len(os.Args) == 2 {
+		dir = project.ResolveOpen(os.Args[1])
+		if !project.IsRepoRoot(dir) || !project.HasCommit(dir) {
+			fmt.Fprintln(os.Stderr, "This folder is not a git project with history. Start qrt and use /open or /new.")
+			os.Exit(1)
+		}
+	} else if wd, err := os.Getwd(); err == nil {
+		if has(wd, ".qrt") && project.IsRepoRoot(wd) || has(wd, ".bridge") && project.IsRepoRoot(wd) {
+			dir = wd
+		}
+	}
+
+	events := make(chan any, 256)
+	app := ui.NewApp(map[agent.Kind]agent.Agent{
+		agent.Claude: agent.ClaudeCLI{},
+		agent.Gemini: agent.GeminiCLI{},
+	}, func(m any) { events <- m }, dir)
+	prog := tea.NewProgram(app)
+
+	// text arrives in tiny pieces, so it is sent in batches
+	go func() {
+		for m := range events {
+			batch := ui.BatchMsg{m}
+			timer := time.After(40 * time.Millisecond)
+		collect:
+			for {
+				select {
+				case m := <-events:
+					batch = append(batch, m)
+				case <-timer:
+					break collect
+				}
+			}
+			prog.Send(batch)
+		}
+	}()
+	if _, err := prog.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func has(dir, name string) bool {
+	st, err := os.Stat(filepath.Join(dir, name))
+	return err == nil && st.IsDir()
+}
