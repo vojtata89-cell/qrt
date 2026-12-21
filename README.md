@@ -54,6 +54,10 @@ When a task fails review twice, a stronger model takes over. When an app has les
 
 Work runs at the same time where it can. Opus decides in the plan what does not depend on each other, and the order is shown under the plan. By itself qrt runs at most two Claude agents (Opus beside Sonnet, never two of the same) and two Gemini agents, and only one of an app that has used 75% of its limit. Every task has its own copy of the project and tasks that change the same files wait for each other. `/swarm claude 2 gemini 3` sets the numbers by hand, `/swarm auto` returns to this.
 
+### Pictures
+
+Ask for proposals, for example `@opus show me 3 proposals of a new menu`. The models send pictures, the app numbers and keeps them (the last 100 of each project), `/images` opens them side by side in the browser and `/images 2` a single one. Then write which number you like. Taking and looking at pictures costs tokens, so they do it only when you want to see something.
+
 ### How they talk to each other
 
 - All models share one conversation. It includes planning, chat and work on tasks, so what you told Opus in `/plan` is known to Sonnet in the chat. It is kept after you close the app, `/clear` starts a new one.

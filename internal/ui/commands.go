@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ var commands = []command{
 	{"/plan", "/plan idea", "the agents ask questions and write a plan, without an idea it continues an interrupted one"},
 	{"/execute", "/execute", "carries out the plan"},
 	{"/status", "/status", "tasks of the plan and spent tokens"},
+	{"/images", "/images [number]", "opens the pictures from the models side by side in the browser"},
 	{"/pause", "/pause", "finishes running steps and waits"},
 	{"/resume", "/resume", "continues after a pause"},
 	{"/stop", "/stop", "stops the agents"},
@@ -149,6 +151,18 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 		return nil, a.try(a.e.Execute())
 	case "/status":
 		a.status, a.statusAt, a.zoom = true, 0, false
+	case "/images":
+		path, err := a.e.Gallery(strings.TrimSpace(rest))
+		if !a.try(err) {
+			return nil, false
+		}
+		a.note("opening %s", path)
+		return func() tea.Msg {
+			if err := openFile(path); err != nil {
+				return engine.LogMsg{From: "qrt", Text: "could not open the pictures: " + err.Error(), Bad: true}
+			}
+			return nil
+		}, true
 	case "/pause":
 		a.pause()
 	case "/resume":
@@ -197,6 +211,20 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 		return nil, false
 	}
 	return nil, true
+}
+
+// openFile shows a file in the default app of the desktop.
+var openFile = func(path string) error {
+	name := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		name = "open"
+	}
+	cmd := exec.Command(name, path)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }
 
 func (a *App) pause() {

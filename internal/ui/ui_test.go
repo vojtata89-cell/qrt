@@ -340,6 +340,31 @@ func TestSwitchOpus(t *testing.T) {
 	}
 }
 
+// /images opens the gallery, or one picture by its number.
+func TestImagesCommand(t *testing.T) {
+	a := app(t)
+	var opened []string
+	old := openFile
+	openFile = func(p string) error { opened = append(opened, filepath.Base(p)); return nil }
+	defer func() { openFile = old }()
+	if _, ok := a.submit("/images"); ok {
+		t.Error("an empty gallery opened")
+	}
+	dir := a.p.StatePath("images")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, "images.json"), []byte(`[{"n":1,"from":"Opus","caption":"menu","file":"1.png"}]`), 0o600)
+	for _, x := range []string{"/images", "/images 1"} {
+		cmd, ok := a.submit(x)
+		if !ok || cmd == nil {
+			t.Fatal(x)
+		}
+		cmd()
+	}
+	if strings.Join(opened, " ") != "index.html 1.png" {
+		t.Error(opened)
+	}
+}
+
 // find returns where a text is on the screen.
 func find(t *testing.T, a *App, s string) (x, y int) {
 	t.Helper()

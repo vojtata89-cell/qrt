@@ -89,10 +89,11 @@ func (d *Dialog) Answer(r Reply) {
 }
 
 type Engine struct {
-	P      *project.Project
-	Agents map[agent.Kind]agent.Agent
-	Help   string // the commands of the app, for models that are asked about it
-	emit   func(any)
+	imageMu sync.Mutex // the folder with images
+	P       *project.Project
+	Agents  map[agent.Kind]agent.Agent
+	Help    string // the commands of the app, for models that are asked about it
+	emit    func(any)
 
 	mu       sync.Mutex
 	cfg      project.Config
@@ -515,7 +516,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	// With a structured answer only the sentences around the JSON are shown.
 	var msg strings.Builder
 	flush := func() {
-		text := strings.TrimSpace(NoteRE.ReplaceAllString(beforeJSON(msg.String())+"\n", ""))
+		text := strings.TrimSpace(ImageRE.ReplaceAllString(NoteRE.ReplaceAllString(beforeJSON(msg.String())+"\n", ""), ""))
 		msg.Reset()
 		if text != "" {
 			e.emit(AgentMsg{lane, t.who, t.to, agent.Event{Type: agent.EvText, Text: "\n"}})
@@ -593,6 +594,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	}
 	e.spend(t, res)
 	flush()
+	res.Text = e.takeImages(t, res.Text)
 	res.Text = e.takeNotes(context.WithoutCancel(ctx), t, me.began, res.Text)
 	waitMu.Lock()
 	st.Status = Done
