@@ -72,7 +72,6 @@ func (e *Engine) execute(ctx context.Context) error {
 	}
 	results := make(chan result)
 	running := map[string]project.Task{}
-	byKind := map[agent.Kind]int{}
 	failed := 0
 	for {
 		for again := true; again; {
@@ -97,7 +96,7 @@ func (e *Engine) execute(ctx context.Context) error {
 				}
 				planned := t.Agent
 				t.Agent = e.available(t.Agent)
-				if byKind[t.Agent.Kind()] >= e.config().Lanes[t.Agent.Kind()] || overlaps(t, running) {
+				if !e.free(t.Agent, running) || overlaps(t, running) {
 					continue
 				}
 				if t.Agent != planned {
@@ -110,7 +109,6 @@ func (e *Engine) execute(ctx context.Context) error {
 				status[t.ID] = "running"
 				e.setTask(t.ID, "working", t.Agent)
 				running[t.ID] = t
-				byKind[t.Agent.Kind()]++
 				go func() { results <- result{t.ID, e.task(ctx, pl, t, branch)} }()
 			}
 		}
@@ -121,7 +119,6 @@ func (e *Engine) execute(ctx context.Context) error {
 		r := <-results
 		t := running[r.id]
 		delete(running, r.id)
-		byKind[t.Agent.Kind()]--
 		if r.err != nil {
 			status[r.id] = "failed"
 			e.setTask(r.id, "failed", t.Agent)
@@ -200,12 +197,8 @@ func (e *Engine) busyOf(k agent.Kind, running map[string]project.Task) string {
 
 func overlaps(t project.Task, running map[string]project.Task) bool {
 	for _, r := range running {
-		for _, a := range t.Files {
-			for _, b := range r.Files {
-				if a == b || strings.HasPrefix(a, strings.TrimSuffix(b, "/")+"/") || strings.HasPrefix(b, strings.TrimSuffix(a, "/")+"/") {
-					return true
-				}
-			}
+		if t.Overlaps(r) {
+			return true
 		}
 	}
 	return false

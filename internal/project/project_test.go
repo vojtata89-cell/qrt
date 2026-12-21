@@ -259,6 +259,25 @@ func TestOldEffort(t *testing.T) {
 	}
 }
 
+// The numbers of agents that used to be the default become automatic, chosen
+// ones stay.
+func TestOldLanes(t *testing.T) {
+	for saved, auto := range map[string]bool{`"lanes":{"claude":1,"gemini":2}`: true, `"lanes":{"claude":2,"gemini":3}`: false,
+		`"lanes":{"claude":1,"gemini":2},"lanesSet":true`: false} {
+		p := env(t)
+		write(t, filepath.Dir(p.configPath()), filepath.Base(p.configPath()), "{"+saved+"}")
+		p.Close()
+		q, err := Open(p.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.Config.Auto() != auto {
+			t.Errorf("%s: %+v", saved, q.Config.Lanes)
+		}
+		q.Close()
+	}
+}
+
 // Projects saved with the alias move to the exact version, a model the user
 // picked stays.
 func TestOldAliases(t *testing.T) {

@@ -236,6 +236,11 @@ func TestCommands(t *testing.T) {
 	if a.p.Config.Lanes[agent.Claude] != 2 || a.p.Config.Lanes[agent.Gemini] != 3 {
 		t.Fatal(a.p.Config.Lanes)
 	}
+	press(a, "/swarm auto", "enter")
+	if !a.p.Config.Auto() {
+		t.Fatal(a.p.Config.Lanes)
+	}
+	press(a, "/swarm claude 2 gemini 3", "enter")
 	press(a, "/model opus claude-opus-5", "enter", "/orchestrator gemini", "enter", "/effort opus high", "enter", "/allow go test", "enter")
 	p := a.p
 	if p.Config.Team[agent.Opus] != "claude-opus-5" || p.Config.Lead != agent.Neon || p.Config.Efforts[agent.Opus] != "high" || !p.Config.Allowed("go test ./...") {

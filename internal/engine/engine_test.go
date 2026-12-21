@@ -182,6 +182,47 @@ func TestExecuteParallel(t *testing.T) {
 	}
 }
 
+// Without numbers from the user Opus runs beside Sonnet, but never two of the
+// same Claude model, and an app near its limit gets one agent.
+func TestSwarmOnItsOwn(t *testing.T) {
+	run := func(r *rig, ts ...project.Task) int {
+		r.c.f, r.g.f = worker, worker
+		r.plan(ts...)
+		r.answer = func(*Dialog) Reply { return pick("Close") }
+		r.e.Execute()
+		if err := r.wait(); err != nil {
+			t.Fatal(err, r.logs)
+		}
+		return r.c.peak
+	}
+	a, b := project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet}, project.Task{ID: "T2", Title: "b", Agent: agent.Opus}
+	if n := run(setup(t), a, b); n != 2 {
+		t.Errorf("Opus and Sonnet: %d ran at once", n)
+	}
+	same := b
+	same.Agent = agent.Sonnet
+	if n := run(setup(t), a, same); n != 1 {
+		t.Errorf("two times Sonnet: %d ran at once", n)
+	}
+	r := setup(t)
+	r.e.SetLimits(agent.Claude, agent.Limits{FiveHour: agent.Window{Known: true, Used: 0.8}})
+	if n := run(r, a, b); n != 1 {
+		t.Errorf("near the limit: %d ran at once", n)
+	}
+	r = setup(t)
+	a.Files, b.Files = []string{"x"}, []string{"x"}
+	if n := run(r, a, b); n != 1 {
+		t.Errorf("the same file: %d ran at once", n)
+	}
+}
+
+func TestOrder(t *testing.T) {
+	pl := project.Plan{Tasks: []project.Task{{ID: "T1", Files: []string{"a"}}, {ID: "T2", Files: []string{"b"}}, {ID: "T3", Files: []string{"a"}}, {ID: "T4", Deps: []string{"T3"}}}}
+	if s := order(pl); s != "\nOrder: T1 + T2 together, then T3, then T4" {
+		t.Fatal(s)
+	}
+}
+
 func TestReviewLoopAndSkip(t *testing.T) {
 	r := setup(t)
 	// without Opus nobody is stronger than Neon, so Neon keeps the task

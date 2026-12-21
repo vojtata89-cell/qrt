@@ -257,6 +257,7 @@ func (e *Engine) plan(ctx context.Context, idea string, old savedPlanning) (err 
 	for _, t := range pl.Tasks {
 		list += fmt.Sprintf("\n- %s %s (%s)", t.ID, t.Title, t.Agent.Label())
 	}
+	list += order(pl)
 	e.log(p.lead.Label(), "You", "the plan \"%s\" has %s:%s", pl.Title, tasks(len(pl.Tasks)), list)
 	if action == "execute" {
 		return e.execute(ctx)
@@ -289,6 +290,36 @@ func (e *Engine) visible(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// togetherText tells whoever writes the plan how many agents may work at once.
+func (e *Engine) togetherText() string {
+	c := e.config()
+	s := fmt.Sprintf("At most %d of opus and sonnet and %d of neon and helium work at once", c.Limit(agent.Claude), c.Limit(agent.Gemini))
+	if c.Auto() {
+		s += ", opus and sonnet only one of each"
+	}
+	return s + "."
+}
+
+// order shows which tasks run together, empty when there is a single task.
+func order(pl project.Plan) string {
+	if len(pl.Tasks) < 2 {
+		return ""
+	}
+	var out []string
+	for _, s := range pl.Steps() {
+		var ids []string
+		for _, t := range s {
+			ids = append(ids, t.ID)
+		}
+		x := strings.Join(ids, " + ")
+		if len(ids) > 1 {
+			x += " together"
+		}
+		out = append(out, x)
+	}
+	return "\nOrder: " + strings.Join(out, ", then ")
 }
 
 func tasks(n int) string {
@@ -513,18 +544,18 @@ Rules:
 - Remaining limits: %s. When two members can do a task equally well, give it to the one with more left.
 - The main goal is to save the limit. You plan and approve, give Opus only the most complex tasks, where the others would probably fail, often none.
 - The user wants neon to write the biggest code: give it every larger coding task if it is on the team. Medium code goes to sonnet: a well-defined feature or fix in a few files, and finishing or connecting what neon started. Searching, web research and small edits go to helium. Without sonnet medium code goes to neon. Sonnet checks helium, neon checks sonnet, Opus approves what neon writes.
-- At most %d of opus and sonnet and %d of neon and helium work at the same time. Another model then reviews every task.
-- Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Still, let whatever can run in parallel.
+- You decide who works when and what runs at the same time: tasks that do not depend on each other and do not share files start together on their own. %s Another model then reviews every task.
+- Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Run work in parallel when the parts are big enough to be worth their own agent and review, preferably by different members, never split small work only to run it at once.
 - Do not plan a final verification and do not write rules about commits, the app takes care of both.
 - No task should be so big that one model must keep more than about ten files or 1500 changed lines in mind. Split it where the parts make sense alone.
 - Name the exact places (file and function) you already know in the body of a task, so that nobody has to look for them again.
 - Put the biggest work first. A small task may run beside it, but nothing waits for a small task it does not really need. A task depends on another one only when it needs its result.
-- Tasks that do not depend on each other must not change the same files. Put the shared base into the first task.
+- Tasks that do not depend on each other must not change the same files, so write every file a task will change into files, also tests and documents. Put the shared base into the first task.
 - Every task must make sense on its own, the agent sees only the summary and its own task.
 - Do not add anything beyond the request. Write what stayed unclear into the summary as an assumption.
 - Available roles:
 %s
-%s`, p.idea, p.transcript.String(), p.last.text(), e.teamText(), e.limitText(), cfg.Lanes[agent.Claude], cfg.Lanes[agent.Gemini], roles.String(), shape)
+%s`, p.idea, p.transcript.String(), p.last.text(), e.teamText(), e.limitText(), e.togetherText(), roles.String(), shape)
 	first, s, err := runJSON(ctx, e, turn{who: p.lead, task: "Writing the plan", dir: p.leadDir, session: p.leadSession, prompt: prompt}, check)
 	pl := first.Plan
 	if err != nil {

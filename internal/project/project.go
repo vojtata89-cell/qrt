@@ -38,8 +38,10 @@ type Config struct {
 	Efforts   map[agent.Worker]string `json:"efforts"`
 	OldEffort string                  `json:"effort,omitempty"` // one level for both, from the first version
 	Lead      agent.Worker            `json:"lead"`
-	Lanes     map[agent.Kind]int      `json:"lanes"`
-	Roles     []string                `json:"roles"` // empty = all
+	// how many agents of each app work at once, nil = the app decides
+	Lanes    map[agent.Kind]int `json:"lanes"`
+	LanesSet bool               `json:"lanesSet,omitempty"` // the user chose the numbers
+	Roles    []string           `json:"roles"`              // empty = all
 }
 
 func defaultConfig() Config {
@@ -47,7 +49,6 @@ func defaultConfig() Config {
 		Permissions: PermEdit,
 		Team:        maps.Clone(agent.DefaultModels),
 		Lead:        agent.Opus,
-		Lanes:       map[agent.Kind]int{agent.Claude: 1, agent.Gemini: 2},
 	}
 }
 
@@ -63,6 +64,18 @@ func (c Config) Members() []agent.Worker {
 		}
 	}
 	return out
+}
+
+// Auto says that the user did not set how many agents work at once.
+func (c Config) Auto() bool { return c.Lanes == nil }
+
+// Limit is how many agents of an app may work at once. On its own the app lets
+// two of each work, see also Engine.room.
+func (c Config) Limit(k agent.Kind) int {
+	if c.Auto() {
+		return 2
+	}
+	return max(1, c.Lanes[k])
 }
 
 // Level is the thinking level of a member, "default" when the app decides.
@@ -289,13 +302,9 @@ func (p *Project) fix() {
 			c.Team[w] = d.Team[w]
 		}
 	}
-	if c.Lanes == nil {
-		c.Lanes = d.Lanes
-	}
-	for _, k := range []agent.Kind{agent.Claude, agent.Gemini} {
-		if c.Lanes[k] < 1 {
-			c.Lanes[k] = 1
-		}
+	// these numbers used to be the default and nobody chose them
+	if !c.LanesSet && c.Lanes[agent.Claude] == 1 && c.Lanes[agent.Gemini] == 2 {
+		c.Lanes = nil
 	}
 	if c.Efforts == nil {
 		c.Efforts = map[agent.Worker]string{}

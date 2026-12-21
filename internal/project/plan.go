@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"qrt/internal/agent"
@@ -47,6 +48,54 @@ func (p Plan) Markdown() string {
 		fmt.Fprintf(&b, "\n%s\n", demote(t.Body))
 	}
 	return b.String()
+}
+
+// Overlaps says whether two tasks change the same files.
+func (t Task) Overlaps(o Task) bool {
+	for _, a := range t.Files {
+		for _, b := range o.Files {
+			if a == b || strings.HasPrefix(a, strings.TrimSuffix(b, "/")+"/") || strings.HasPrefix(b, strings.TrimSuffix(a, "/")+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Steps groups the tasks by when they can run: those in one step do not wait
+// for each other and do not change the same files.
+func (p Plan) Steps() [][]Task {
+	var out [][]Task
+	at := map[string]int{}
+	left := p.Tasks
+	for len(left) > 0 {
+		var later []Task
+		for _, t := range left {
+			n, ready := 0, true
+			for _, d := range t.Deps {
+				s, ok := at[d]
+				ready = ready && ok
+				n = max(n, s+1)
+			}
+			if !ready {
+				later = append(later, t)
+				continue
+			}
+			for n < len(out) && slices.ContainsFunc(out[n], t.Overlaps) {
+				n++
+			}
+			for n >= len(out) {
+				out = append(out, nil)
+			}
+			out[n] = append(out[n], t)
+			at[t.ID] = n
+		}
+		if len(later) == len(left) { // an unknown task or a circle
+			return append(out, later)
+		}
+		left = later
+	}
+	return out
 }
 
 // demote lowers headings in text so they do not look like task headings.

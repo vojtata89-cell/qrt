@@ -306,6 +306,39 @@ func (e *Engine) Resume() bool {
 	return true
 }
 
+// saveFrom is the used part of a limit from which the app stops running more
+// agents of that app at once, unless the user set the number.
+const saveFrom = 0.75
+
+// room is how many agents of an app may work now. Call it with the lock held.
+func (e *Engine) room(k agent.Kind) int {
+	l := e.limits[k]
+	if e.cfg.Auto() && max(current(l.FiveHour), current(l.Week)) >= saveFrom {
+		return 1
+	}
+	return e.cfg.Limit(k)
+}
+
+// single says that only one agent of this model may work at once: on its own
+// the app runs Opus beside Sonnet, but never two of the same Claude model.
+func (e *Engine) single(w agent.Worker) bool { return e.cfg.Auto() && w.Kind() == agent.Claude }
+
+// free says whether another task of this model can start beside the running ones.
+func (e *Engine) free(w agent.Worker, running map[string]project.Task) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, t := range running {
+		if t.Agent == w && e.single(w) {
+			return false
+		}
+		if t.Agent.Kind() == w.Kind() {
+			n++
+		}
+	}
+	return n < e.room(w.Kind())
+}
+
 // acquire waits for a free agent and for the end of a pause. It returns the
 // number of the column for the model.
 func (e *Engine) acquire(ctx context.Context, w agent.Worker) (int, error) {
@@ -316,7 +349,7 @@ func (e *Engine) acquire(ctx context.Context, w agent.Worker) (int, error) {
 		e.mu.Lock()
 		wait := e.resume
 		if wait == nil {
-			if k := w.Kind(); e.running[k] < e.cfg.Lanes[k] {
+			if k := w.Kind(); e.running[k] < e.room(k) && !(e.single(w) && slices.Contains(e.slots[w], true)) {
 				e.running[k]++
 				i := 0
 				for i < len(e.slots[w]) && e.slots[w][i] {

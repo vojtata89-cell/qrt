@@ -33,7 +33,7 @@ var commands = []command{
 	{"/model", "/model [member] [model]", "what model each member uses"},
 	{"/effort", "/effort [member] [level]", "how much a model thinks, /effort all for everyone"},
 	{"/orchestrator", "/orchestrator [member]", "who leads, Opus by default"},
-	{"/swarm", "/swarm claude 2 gemini 2", "how many agents at once and with which roles"},
+	{"/swarm", "/swarm auto", "how many agents at once: auto, or claude 2 gemini 3, and with which roles"},
 	{"/permissions", "/permissions", "what agents may do without asking"},
 	{"/allow", "/allow command prefix", "allows a command without asking"},
 	{"/role", "/role name description", "your own agent role"},
@@ -525,6 +525,14 @@ func (a *App) orchestrator(args []string) bool {
 
 const maxLanes = 6
 
+func swarmText(c project.Config) string {
+	s := fmt.Sprintf("%d × Claude, %d × Gemini", c.Limit(agent.Claude), c.Limit(agent.Gemini))
+	if c.Auto() {
+		return "auto, at most " + s
+	}
+	return s
+}
+
 func (a *App) swarm(args []string) bool {
 	c := &a.p.Config
 	if len(args) == 0 {
@@ -537,7 +545,7 @@ func (a *App) swarm(args []string) bool {
 			}
 			qs = append(qs, q)
 		}
-		a.pick("Swarm", fmt.Sprintf("Now: %d × Claude, %d × Gemini. More agents are faster but use the limit faster.", c.Lanes[agent.Claude], c.Lanes[agent.Gemini]),
+		a.pick("Swarm", "Now: "+swarmText(*c)+". More agents are faster but use the limit faster. /swarm auto lets the app decide.",
 			qs, func(r engine.Reply) tea.Cmd {
 				x := []string{"claude", first(r, 0), "gemini", first(r, 1)}
 				if len(r.Answers) > 2 && len(r.Answers[2]) > 0 {
@@ -548,12 +556,19 @@ func (a *App) swarm(args []string) bool {
 			})
 		return true
 	}
-	bad := errors.New("try /swarm claude 2 gemini 3 or /swarm role tester,designer (or role all)")
+	if len(args) == 1 && args[0] == "auto" {
+		c.Lanes, c.LanesSet = nil, false
+		a.save()
+		a.note("swarm: %s", swarmText(*c))
+		return true
+	}
+	bad := errors.New("try /swarm auto, /swarm claude 2 gemini 3 or /swarm role tester,designer (or role all)")
 	if len(args)%2 != 0 {
 		a.fail(bad)
 		return false
 	}
-	lanes := map[agent.Kind]int{agent.Claude: c.Lanes[agent.Claude], agent.Gemini: c.Lanes[agent.Gemini]}
+	lanes := map[agent.Kind]int{agent.Claude: c.Limit(agent.Claude), agent.Gemini: c.Limit(agent.Gemini)}
+	numbers := false
 	roles := c.Roles
 	for i := 0; i < len(args); i += 2 {
 		if args[i] == "role" {
@@ -575,15 +590,18 @@ func (a *App) swarm(args []string) bool {
 			a.fail(fmt.Errorf("%w, the number is 1 to %d", bad, maxLanes))
 			return false
 		}
-		lanes[k] = n
+		lanes[k], numbers = n, true
 	}
-	c.Lanes, c.Roles = lanes, roles
+	c.Roles = roles
+	if numbers {
+		c.Lanes, c.LanesSet = lanes, true
+	}
 	a.save()
 	who := "all"
 	if len(roles) > 0 {
 		who = strings.Join(roles, ", ")
 	}
-	a.note("swarm: %d × Claude, %d × Gemini, roles: %s", lanes[agent.Claude], lanes[agent.Gemini], who)
+	a.note("swarm: %s, roles: %s", swarmText(*c), who)
 	return true
 }
 
