@@ -218,6 +218,9 @@ func (e *Engine) cleanTree(ctx context.Context) (bool, error) {
 	return true, e.P.CommitAll(ctx, "State before running the plan")
 }
 
+// verifyHow keeps a fix of three lines from ending with minutes of testing.
+const verifyHow = "Verify the result in proportion to the change. After a small fix, such as a few lines, a text or a condition, run only the quickest check that covers it, once. Run tests of the parts you changed or that use them, not of a part your change cannot affect, and do not build your own browser test for a small fix when reading the code or an existing test is enough. Bigger or risky changes get the full tests. Say what you did not verify."
+
 type review struct {
 	OK      *bool    `json:"ok"`
 	Issues  []string `json:"issues"`
@@ -326,7 +329,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	}
 	msg := t.ID + ": " + t.Title
 	work := turn{who: t.Agent, web: true, brief: brief, id: t.ID, with: e.crew(t), role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, files: t.Files, edit: true,
-		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + blockedHow + " " + e.commands() + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
+		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. " + verifyHow + " " + blockedHow + " " + e.commands() + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
 	if from != "" {
 		work.prompt += startedNote
 		msg := msg + " (continues from the unfinished work)"
@@ -643,8 +646,8 @@ func (e *Engine) finalCheck(ctx context.Context, pl project.Plan) (bool, error) 
 		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Every task was checked in detail, do not do that again. Look only at what no single review could see: whether the parts fit together, for example that one uses what the other really provides, and whether the goal is met as a whole. Do not change anything. " + limitNote(limit) + " " + e.commands() + " " + updates + "\n\n" + e.passed(w.Tree(ctx)) + "\n\n" + done +
 			"\n\n" + e.teamText() + `
 End with a single JSON object:
-{"ok":true,"report":"first sentence: whether it works; then briefly how to run the result and what does not work, if anything","fixes":[{"id":"F1","title":"short name","agent":"neon","role":"","deps":[],"files":["path"],"body":"what exactly to fix and how to verify it"}]}
-Put only fixes of real problems into fixes, otherwise leave it empty. Fix ids must differ from the finished tasks.`},
+{"ok":true,"report":"first sentence: whether it works; then briefly how to run the result and what does not work, if anything","fixes":[{"id":"F1","title":"short name","agent":"neon","role":"","deps":[],"files":["path"],"body":"what exactly to fix and the quickest check that proves it"}]}
+Put only fixes of real problems into fixes, otherwise leave it empty. Join small fixes into a single task, each task costs its own agent and review. Fix ids must differ from the finished tasks.`},
 		func(v verdict) error {
 			if v.OK == nil || v.Report == "" {
 				return errors.New("missing ok or report")

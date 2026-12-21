@@ -950,6 +950,28 @@ func TestTeamRoles(t *testing.T) {
 	}
 }
 
+// A small fix must not end with minutes of testing, a big change still gets
+// the full tests.
+func TestVerifyInProportion(t *testing.T) {
+	r := setup(t)
+	var got string
+	r.c.f = func(ctx context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		if q.Edit {
+			got = q.Prompt
+		}
+		return worker(ctx, q, p)
+	}
+	r.g.f = worker
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet})
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "in proportion to the change") || !strings.Contains(got, "get the full tests") {
+		t.Errorf("%q", got)
+	}
+}
+
 // Without Neon the work of Sonnet goes to Opus, not to the weaker Helium.
 func TestReviewersWithoutNeon(t *testing.T) {
 	r := setup(t)
