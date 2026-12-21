@@ -52,7 +52,7 @@ The app itself is in English. The models answer in the language you write in.
 
 When a task fails review twice, a stronger model takes over. When an app has less than 10% of its limit left, the other one gets the work. `/team opus neon` picks who works and `/team all` brings everyone back, `/model` changes the models, `/effort helium high` how much each one thinks, `/orchestrator` the lead.
 
-Work runs at the same time where it can. Opus decides in the plan what does not depend on each other, and the order is shown under the plan. By itself qrt runs at most two Claude agents (Opus beside Sonnet, never two of the same) and two Gemini agents, and only one of an app that has used 75% of its limit. Every task has its own copy of the project and tasks that change the same files wait for each other. `/swarm claude 2 gemini 3` sets the numbers by hand, `/swarm auto` returns to this.
+Work runs at the same time where it can. Opus decides in the plan what does not depend on each other, and the order is shown under the plan. When one part only needs to know what another will provide, both tasks get the same agreement and start together instead of waiting. The model that checks the plan also looks for needless waiting. By itself qrt runs at most two Claude agents (Opus beside Sonnet, never two of the same) and two Gemini agents, and only one of an app that has used 75% of its limit. Every task has its own copy of the project and tasks that change the same files wait for each other. `/swarm claude 2 gemini 3` sets the numbers by hand, `/swarm auto` returns to this.
 
 ### Pictures
 

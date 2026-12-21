@@ -217,9 +217,59 @@ func TestSwarmOnItsOwn(t *testing.T) {
 }
 
 func TestOrder(t *testing.T) {
-	pl := project.Plan{Tasks: []project.Task{{ID: "T1", Files: []string{"a"}}, {ID: "T2", Files: []string{"b"}}, {ID: "T3", Files: []string{"a"}}, {ID: "T4", Deps: []string{"T3"}}}}
-	if s := order(pl); s != "\nOrder: T1 + T2 together, then T3, then T4" {
-		t.Fatal(s)
+	r := setup(t)
+	task := func(id string, w agent.Worker, file string, deps ...string) project.Task {
+		return project.Task{ID: id, Title: id, Agent: w, Files: []string{file}, Deps: deps}
+	}
+	for want, ts := range map[string][]project.Task{
+		"T1 + T2 together, then T3, then T4": {task("T1", agent.Opus, "a"), task("T2", agent.Sonnet, "b"), task("T3", agent.Neon, "a"), task("T4", agent.Neon, "d", "T3")},
+		// two of the same Claude model never run at once
+		"T1 + T3 together, then T2": {task("T1", agent.Sonnet, "a"), task("T2", agent.Sonnet, "b"), task("T3", agent.Helium, "c")},
+		// and there are two places for Gemini
+		"T1 + T2 together, then T3": {task("T1", agent.Neon, "a"), task("T2", agent.Helium, "b"), task("T3", agent.Neon, "c")},
+	} {
+		if s := r.e.order(project.Plan{Tasks: ts}); s != "\nOrder: "+want {
+			t.Errorf("%q, want %q", s, want)
+		}
+	}
+}
+
+// Whoever checks the plan sees what waits for what, and the worker knows that
+// the other side of an agreement may be missing for now.
+func TestPlanWithoutWaiting(t *testing.T) {
+	r := setup(t)
+	var critic, fix, work string
+	r.c.f = func(ctx context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		plan := `{"title":"x","summary":"s","tasks":[{"id":"T1","title":"a","agent":"neon","files":["a"],"body":"b"},{"id":"T2","title":"c","agent":"sonnet","deps":["T1"],"files":["b"],"body":"b"}]}`
+		if strings.Contains(q.Prompt, "has comments on the plan") {
+			fix = q.Prompt
+			return strings.Replace(plan, `"deps":["T1"],`, "", 1), nil
+		}
+		if q.Edit {
+			work = q.Prompt
+			return worker(ctx, q, p)
+		}
+		return plan, nil
+	}
+	r.g.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		critic = q.Prompt
+		return `{"ok":false,"issues":["T2 needs only the names, agree on them"]}`, nil
+	}
+	r.answer = func(*Dialog) Reply { return pick("Keep it for later") }
+	r.e.start(func(ctx context.Context) error {
+		return r.e.plan(ctx, "idea", savedPlanning{Idea: "idea", Ready: true})
+	})
+	if err := r.wait(); err != nil {
+		t.Fatal(err, r.logs)
+	}
+	if !strings.Contains(critic, "Order: T1, then T2.") || !strings.Contains(fix, "agree on them") {
+		t.Errorf("%q", critic)
+	}
+	if s := strings.Join(r.logs, "\n"); !strings.Contains(s, "Order: T1 + T2 together") {
+		t.Error(s)
+	}
+	if s := r.e.crew(project.Task{Agent: agent.Sonnet}); !strings.Contains(s, "keep to it exactly") {
+		t.Error(s, work)
 	}
 }
 

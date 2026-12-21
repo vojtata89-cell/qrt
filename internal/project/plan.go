@@ -63,8 +63,9 @@ func (t Task) Overlaps(o Task) bool {
 }
 
 // Steps groups the tasks by when they can run: those in one step do not wait
-// for each other and do not change the same files.
-func (p Plan) Steps() [][]Task {
+// for each other and do not change the same files. Fits says whether there is a
+// free agent for one more task in a step.
+func (p Plan) Steps(fits func(step []Task, t Task) bool) [][]Task {
 	var out [][]Task
 	at := map[string]int{}
 	left := p.Tasks
@@ -81,7 +82,7 @@ func (p Plan) Steps() [][]Task {
 				later = append(later, t)
 				continue
 			}
-			for n < len(out) && slices.ContainsFunc(out[n], t.Overlaps) {
+			for n < len(out) && (slices.ContainsFunc(out[n], t.Overlaps) || !fits(out[n], t)) {
 				n++
 			}
 			for n >= len(out) {

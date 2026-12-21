@@ -284,7 +284,7 @@ func (e *Engine) plan(ctx context.Context, idea string, old savedPlanning) (err 
 	for _, t := range pl.Tasks {
 		list += fmt.Sprintf("\n- %s %s (%s)", t.ID, t.Title, t.Agent.Label())
 	}
-	list += order(pl)
+	list += e.order(pl)
 	e.log(p.lead.Label(), "You", "the plan \"%s\" has %s:%s", pl.Title, tasks(len(pl.Tasks)), list)
 	if action == "execute" {
 		return e.execute(ctx)
@@ -330,12 +330,25 @@ func (e *Engine) togetherText() string {
 }
 
 // order shows which tasks run together, empty when there is a single task.
-func order(pl project.Plan) string {
+func (e *Engine) order(pl project.Plan) string {
 	if len(pl.Tasks) < 2 {
 		return ""
 	}
 	var out []string
-	for _, s := range pl.Steps() {
+	cfg := e.config()
+	fits := func(step []project.Task, t project.Task) bool {
+		n := 0
+		for _, x := range step {
+			if x.Agent == t.Agent && e.single(t.Agent) {
+				return false
+			}
+			if x.Agent.Kind() == t.Agent.Kind() {
+				n++
+			}
+		}
+		return n < cfg.Limit(t.Agent.Kind())
+	}
+	for _, s := range pl.Steps(fits) {
 		var ids []string
 		for _, t := range s {
 			ids = append(ids, t.ID)
@@ -582,15 +595,16 @@ What your colleague found:
 Rules:
 - %s
 - Remaining limits: %s. When two members can do a task equally well, give it to the one with more left.
-- The main goal is to save the limit. You plan and approve, give Opus only the most complex tasks, where the others would probably fail, often none.
+- The main goal is to save the limit. You plan and approve, give Opus only the most complex tasks, where the others would probably fail, often none. One exception: when two big independent tasks would otherwise both go to sonnet and wait for each other, and nobody else on the team fits, give the harder one to opus so that they run at once. Two tasks for the same Claude model always run one after another. Do not use the exception when the Claude limit is more than three quarters used, only one agent works then anyway.
 - The user wants neon to write the biggest code: give it every larger coding task if it is on the team. Medium code goes to sonnet: a well-defined feature or fix in a few files, and finishing or connecting what neon started. Searching, web research and small edits go to helium. Without sonnet medium code goes to neon. Sonnet checks helium, neon checks sonnet, Opus approves what neon writes.
 - You decide who works when and what runs at the same time: tasks that do not depend on each other and do not share files start together on their own. %s Another model then reviews every task.
-- Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Run work in parallel when the parts are big enough to be worth their own agent and review, preferably by different members, never split small work only to run it at once.
+- Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Run work in parallel when the parts are big enough to be worth their own agent and review, by different members, never split small work only to run it at once.
 - Do not plan a final verification and do not write rules about commits, the app takes care of both.
 - No task should be so big that one model must keep more than about ten files or 1500 changed lines in mind. Split it where the parts make sense alone.
 - Name the exact places (file and function) you already know in the body of a task, so that nobody has to look for them again.
-- Put the biggest work first. A small task may run beside it, but nothing waits for a small task it does not really need. A task depends on another one only when it needs its result.
-- Tasks that do not depend on each other must not change the same files, so write every file a task will change into files, also tests and documents. Put the shared base into the first task.
+- Put the biggest work first. A small task may run beside it, but nothing waits for a small task it does not really need. A task depends on another one only when its work cannot even be written without the finished files of the other.
+- Often one part only needs to know what the other will provide: names, states, numbers, fields, a file format. Then do not make it wait. Decide this agreement yourself, look up in the code what already exists, and write it word for word into the body of both tasks under "Agreement:", with who provides and who uses it. Keep it to a few lines with only what both sides must match, do not design or compute the rest in the plan. Both start at once, each builds and tests against the agreement, and the final check verifies that they fit. For example the logic of a new screen and its texts and look can be made at the same time.
+- Tasks that do not depend on each other must not change the same files, so write every file a task will change into files, also tests and documents. When two parts would touch the same file, give all changes of that file to one of them.
 - Every task must make sense on its own, the agent sees only the summary and its own task.
 - When the user wants to see proposals, the task ends by sending the pictures into the conversation with @image lines, and the user chooses before anything in the project changes.
 - Do not add anything beyond the request. Write what stayed unclear into the summary as an assumption.
@@ -605,11 +619,15 @@ Rules:
 	if e.alone() {
 		return pl, nil
 	}
+	speed := ""
+	if s := strings.TrimSpace(e.order(pl)); s != "" {
+		speed = "\nHow the app will run it. " + s + ". " + e.togetherText() + " When a bigger task waits for another one only because of names, states or a format that can be agreed on now, or because two parallel tasks belong to the same member, say which dependency to drop, what the agreement in both tasks should say, or who should take the task. Leave real dependencies and small plans as they are, splitting costs tokens.\n"
+	}
 	critic := e.reviewer(p.lead)
 	c, _, err := runJSON(ctx, e, turn{who: critic, explore: true, task: "Reviewing the plan of " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(),
 		with: p.lead.Label() + " wrote the plan and gets your comments.",
 		prompt: "Check your colleague's plan against what the user wanted. Look only for real problems: missing things, extra things, wrong dependencies, tasks changing the same files, unrealistic steps. The plan comes from research that is already paid for, so do not repeat it: judge the plan by its text and look into the project only where a mistake would break it. For that, " + narrowCheck + " Do not change anything.\n\n" +
-			"Idea:\n" + p.idea + "\n\nThe user's answers:\n" + p.transcript.String() + "\nPlan:\n" + pl.Markdown() +
+			"Idea:\n" + p.idea + "\n\nThe user's answers:\n" + p.transcript.String() + "\nPlan:\n" + pl.Markdown() + speed +
 			"\nEnd with a single JSON object: {\"ok\":true,\"issues\":[\"specific problem and how to fix it\"]}"},
 		func(c critique) error {
 			if c.OK == nil {

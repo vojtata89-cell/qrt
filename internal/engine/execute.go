@@ -506,7 +506,7 @@ func (e *Engine) crew(t project.Task) string {
 	if lead := e.config().Lead; lead != t.Agent {
 		s += lead.Label() + " leads and wrote the plan. "
 	}
-	s += "Colleagues may be working on other tasks of the plan in their own copies.\nWhen the task is unclear, or tests keep failing after your first fix, ask instead of guessing. Write to colleagues only when you need an answer to go on, never to announce something: every message is paid for. The lead knows the plan best. " + mailHow
+	s += "Colleagues may be working on other tasks of the plan in their own copies. When your task has an agreement with another one, keep to it exactly: the other part may not be in your copy yet, that is not an obstacle, test your side against the agreement. If it cannot work as written, ask the lead instead of changing it on your own.\nWhen the task is unclear, or tests keep failing after your first fix, ask instead of guessing. Write to colleagues only when you need an answer to go on, never to announce something: every message is paid for. The lead knows the plan best. " + mailHow
 	return s
 }
 
