@@ -129,7 +129,10 @@ func (e *Engine) where(t turn) string {
 		}
 		e.mu.Unlock()
 	}
-	b.WriteString("\n" + reading)
+	if t.small {
+		return b.String()
+	}
+	b.WriteString("\n" + e.codeText(t.dir, t.prompt, t.files, t.id == ""))
 	if n := e.notesText(t.dir, t.who, time.Time{}, t.files); n != "" {
 		b.WriteString("\n" + n)
 	}
@@ -256,7 +259,7 @@ func (e *Engine) about(me agent.Worker) string {
 - Answer simple questions and do small things alone, every message uses up the user's limit. Never claim that you talked to someone when you did not.
 `)
 	}
-	b.WriteString("\n" + reading + " " + e.commands() + "\n" + noteHow + "\n")
+	b.WriteString("\n" + e.codeText(e.P.Dir, "", nil, true) + "\n" + e.commands() + "\n" + noteHow + "\n")
 	b.WriteString("\nOnly the user can type app commands, you can only recommend them. When the user asks how to change something in qrt, such as the team, models, lead or permissions, " +
 		"answer from this list and do not search the project for it:\n" + e.Help +
 		"\nThe plan, if there is one, is in .qrt/plan.md. When a task of it gets finished here in the conversation and its check is done, end your answer with a line such as @plan: T1 done, so that /execute does not do it again. Do not edit the status in the file yourself. Work that needs several people for longer is better done with /plan and /execute.")

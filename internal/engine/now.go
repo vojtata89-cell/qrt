@@ -34,6 +34,12 @@ func newLive(t turn, stop context.CancelCauseFunc) *live {
 	return &live{who: t.who, stop: stop, task: t.task, dir: t.dir, began: time.Now(), quiet: time.Now(), open: map[string]string{}}
 }
 
+func (l *live) used() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.tokens
+}
+
 func (l *live) event(ev agent.Event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

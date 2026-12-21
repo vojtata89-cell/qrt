@@ -68,14 +68,17 @@ When a task fails review twice, a stronger model takes over. When an app has les
 - A model that repeats the same text, or says nothing for 15 minutes with no step running, is stopped and starts once more.
 - A plan or an idea that belongs to another project is recognized before any work. The app offers to switch there and takes the plan and your answers along.
 - A task that cannot be done, or one where no file changed, is not reviewed again and again and no stronger model takes it over. Everybody waits and the app asks you. `enter` stops the plan.
+- A review may use about 80k tokens with Claude and 120k with Gemini, then the app stops it and asks for the verdict. A second review of the same task gets only the reported problems and what changed since, and less than half of that.
+- The app itself sees which tests passed and on exactly which code. Reviewers and the final check are told not to run them again. When anything changed after the tests, they are run again.
 - A task gets at most 6 reviews. After every 500k tokens in one job the app asks whether to go on. It asks between steps, so a step that already runs is finished first.
 - `/stop`, `/quit` or closing the window keeps the work. `/plan` without an idea continues interrupted planning, `/execute` continues unfinished tasks, and a model you talk to remembers what it was doing.
 - A task finished in the conversation instead of `/execute` is marked as done in the plan by the models.
 
 ### Saving the limit
 
+- The app keeps a map of the code: every function and type and the lines where it is. It is made without a model and only changed files are read again. A task comes with the places it talks about, and the models look into the code with `qrt code show NAME`, `qrt code find TEXT` and `qrt code map FILE`, which print only that part. You can use them too.
 - Whoever changes files leaves short notes: which file and function, what it does now, how to check it. Research during planning leaves them too. Colleagues get them, and so does the same model in a new conversation, instead of reading the code again. When the file changes later, the note is marked as old.
-- The models are told to start from those places and to search with grep instead of reading whole files, and to hand over big work in parts.
+- The models are told to start from those places and to look only at the parts they need instead of reading whole files, and to hand over big work in parts.
 - A conversation longer than 200k tokens, or 60k after an hour of silence, is replaced by a new one. The model gets a summary of what was said, so it does not pay for the whole history with every step.
 - Gemini forgets a loaded conversation within minutes, so one over 100k tokens is replaced after 2 minutes of silence, and every research during planning starts a new one.
 - The column shows how much a model read and how much it wrote, and for how long it has been thinking. Long thinking shows nothing else, that is normal. `/status` also shows what everyone is doing now. `/status` says which limit it comes from.

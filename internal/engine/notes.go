@@ -49,9 +49,6 @@ const noteFound = "Whoever plans, checks and does the work after you starts with
 	"@note: path/to/file · function or part · what is there and what it depends on\n" +
 	"Name functions, not line numbers. The app hides these lines and hands them to colleagues. Places that already have a note and are not marked as old do not need to be opened or noted again."
 
-// reading keeps the biggest expense down.
-const reading = "Reading is what costs the most. Start from the places and notes you were given, find the rest with grep and open only the lines around it. Read a whole file only when you rewrite most of it."
-
 // fewSteps matters because every step sends at least two thousand tokens,
 // even one that only looks whether the tests have ended.
 const fewSteps = "Every step costs thousands of tokens, whatever it does, so do more in one: open all the places you need at once, join commands with &&, make all edits together. Let tests and builds run to their end in one step instead of checking on them again and again."

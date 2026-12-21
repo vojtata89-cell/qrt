@@ -7,19 +7,26 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"qrt/internal/agent"
+	"qrt/internal/codemap"
 	"qrt/internal/project"
 	"qrt/internal/ui"
 )
 
 func main() {
+	// the models use it to look into the code without reading whole files
+	if len(os.Args) > 2 && os.Args[1] == "code" {
+		wd, _ := os.Getwd()
+		os.Exit(codemap.Main(os.Args[2:], wd, os.Stdout))
+	}
 	if len(os.Args) > 2 || (len(os.Args) == 2 && (os.Args[1] == "-h" || os.Args[1] == "--help")) {
-		fmt.Println("Usage: qrt [project folder]\n\nWithout a folder it opens the project in the current folder, if there is one.")
+		fmt.Println("Usage: qrt [project folder]\n\nWithout a folder it opens the project in the current folder, if there is one.\n\nLooking into the code of a project:\n" + strings.ReplaceAll(codemap.Usage, "BIN", "qrt"))
 		return
 	}
 	dir := ""

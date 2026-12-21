@@ -476,7 +476,7 @@ func TestEscalationAndFixes(t *testing.T) {
 				return `{"ok":false,"report":"something is missing","fixes":[{"id":"F1","title":"fix","agent":"neon","body":"b"}]}`, nil
 			}
 			return `{"ok":true,"report":"it works"}`, nil
-		case strings.Contains(q.Prompt, "+gemini-helium-high"):
+		case strings.Contains(q.Prompt, "+gemini-helium-high"), strings.Contains(q.Prompt, "(nothing, your colleague"):
 			return `{"ok":false,"issues":["wrong"]}`, nil
 		}
 		return `{"ok":true}`, nil

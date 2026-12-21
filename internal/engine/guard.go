@@ -176,7 +176,12 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 		}
 		var in interruptError
 		var stuck stuckError
+		var over limitError
 		switch {
+		case errors.As(err, &over) && t.limit != lastWords && res.Session != "":
+			e.log("qrt", t.who.Label(), "%dk tokens is enough for this step, answer now", over.n/1000)
+			t.session, t.limit = res.Session, lastWords
+			t.prompt = "You have used up the tokens for this step. Do not open or run anything more. Answer now from what you already know, in the form you were asked for. What you did not get to check is not a problem to report."
 		case errors.As(err, &in):
 			if res.Session != "" {
 				t.session = res.Session

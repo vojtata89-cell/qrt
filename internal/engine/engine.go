@@ -113,6 +113,7 @@ type Engine struct {
 	speech   string               // a piece of the user's own text, the models answer in its language
 	used     map[agent.Worker]int // tokens used in this job
 	live     []*live
+	proofs   []proof // tests seen to pass while the plan runs
 	notes    []Note
 	mergeMu  sync.Mutex
 	permMu   sync.Mutex // permission requests go one at a time
@@ -422,6 +423,8 @@ type turn struct {
 	edit    bool
 	explore bool // looks around for others and leaves notes
 	web     bool
+	limit   int    // tokens after which the model has to answer, 0 means no limit
+	small   bool   // the prompt has all the places, no map and no notes are added
 	brief   string // the task for someone who takes over without context
 	asked   int    // messages to colleagues sent during this task
 	confirm bool   // ask before every file change
@@ -439,6 +442,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	watch := newGuard(ctx, stop)
+	tests := newWitness(t)
 	me := newLive(t, stop)
 	e.mu.Lock()
 	e.live = append(e.live, me)
@@ -503,6 +507,12 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 		func(ev agent.Event) {
 			watch.event(ev)
 			me.event(ev)
+			tests.event(ctx, e, ev)
+			// only a new step is stopped, an answer that is being written is not
+			if ev.Type == agent.EvToolStart && t.limit > 0 && me.used() > t.limit {
+				stop(limitError{t.limit})
+				return
+			}
 			switch ev.Type {
 			case agent.EvThink: // only that it goes on, never what it says
 				if time.Since(thought) > time.Second {
@@ -553,7 +563,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	res.Text = e.takeNotes(context.WithoutCancel(ctx), t, me.began, res.Text)
 	waitMu.Lock()
 	st.Status = Done
-	if err != nil && !errors.As(err, &in) {
+	if err != nil && !errors.As(err, &in) && !errors.As(err, new(limitError)) {
 		st.Status = Failed
 	}
 	e.emit(st)
@@ -578,6 +588,8 @@ func (e *Engine) permit(ctx context.Context, t turn, p agent.PermRequest, wait f
 	case cfg.Permissions == project.PermAll:
 		return true
 	case p.Kind == agent.PermRead && cfg.Permissions == project.PermEdit:
+		return true
+	case p.Kind == agent.PermCommand && cfg.Permissions == project.PermEdit && onlyLooks(p.Detail):
 		return true
 	case p.Kind == agent.PermCommand && cfg.Allowed(p.Detail):
 		return true

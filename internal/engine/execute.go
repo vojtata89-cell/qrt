@@ -47,7 +47,7 @@ func (e *Engine) execute(ctx context.Context) error {
 		return err
 	}
 	e.mu.Lock()
-	e.planName, e.tasks = pl.Title, map[string]TaskView{}
+	e.planName, e.tasks, e.proofs = pl.Title, map[string]TaskView{}, nil
 	e.mu.Unlock()
 	branch := e.P.Branch(ctx)
 	status := map[string]string{} // "", "running", "done", "failed"
@@ -342,6 +342,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		e.log("qrt", t.Agent.Label(), "%s", msg)
 	}
 	rounds, before := 0, ""
+	var last *look // the previous review
 	for {
 		res, err := e.attempt(ctx, &work)
 		if err != nil {
@@ -374,7 +375,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		}
 		rounds++
 		e.setTask(t.ID, "in review", work.who)
-		rv, err := e.review(ctx, w, work.who, brief, res.Text, t)
+		rv, err := e.review(ctx, w, work.who, brief, res.Text, t, last)
 		if err != nil {
 			return err
 		}
@@ -392,6 +393,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		if len(rv.Issues) == 0 {
 			break
 		}
+		last = &look{w.Tip(), rv.Issues}
 		e.setTask(t.ID, "working", work.who)
 		now := w.Tree(ctx)
 		stale := now == before && e.stronger(work.who) == work.who // the fix fixed nothing and nobody stronger is left
@@ -474,7 +476,30 @@ func (e *Engine) crew(t project.Task) string {
 	return s
 }
 
-func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worker, brief, report string, t project.Task) (review, error) {
+// look is what a review found and in which commit.
+type look struct {
+	tip    string
+	issues []string
+}
+
+const verdictHow = "\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. When nobody can do the task here at all, for example the code is not in this folder, put the reason into blocked and leave issues empty, otherwise leave blocked empty. End with a single JSON object: {\"ok\":true,\"blocked\":\"\",\"issues\":[\"file:line, what is wrong and how to fix it\"]}"
+
+// again asks about a repaired task. The first review already went through all
+// of it, so only the reported problems and the new changes are looked at.
+func (e *Engine) again(ctx context.Context, w *project.Worktree, t project.Task, report string, last *look) string {
+	diff, err := w.Since(ctx, last.tip)
+	switch {
+	case err != nil || len(diff) > 24000:
+		diff = "The new changes are long, open only the parts about the problems: git diff " + last.tip + " HEAD -- <file>"
+	case diff == "":
+		diff = "(nothing, your colleague's answer says why)"
+	}
+	return "Review your colleague's corrections of task " + t.ID + ": " + t.Title + ". The whole task has already been reviewed, these problems were found:\n- " + strings.Join(last.issues, "\n- ") +
+		"\n\nYour colleague answers:\n" + report + "\n\nEverything that changed since that review:\n" + diff + "\n\n" + e.passed(w.Tree(ctx)) +
+		"\n\nCheck only whether these problems are solved, or rightly refused, and whether these new changes broke something. Do not go through the rest of the task again and do not look for new problems in it. Do not change files. " + e.commands() + verdictHow
+}
+
+func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worker, brief, report string, t project.Task, last *look) (review, error) {
 	diff, err := w.Diff(ctx)
 	if err != nil {
 		return review{}, err
@@ -489,14 +514,18 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 	if k == e.config().Lead && by == agent.Neon {
 		// the lead approves from the summary and Neon's report and opens
 		// only what looks risky, a whole diff would spend the Claude limit
-		diff = w.Stat(ctx) + "\nThis is only the summary. Open just the few places that look risky with git diff " + w.Base + " HEAD -- <file>."
+		diff = w.Sizes(ctx) + "\nThis is only the summary. Open just the few places that look risky with git diff " + w.Base + " HEAD -- <file>."
 	}
 	e.log(by.Label(), k.Label(), "please review %s", t.ID)
-	r, _, err := runJSON(ctx, e, turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, files: t.Files, to: by.Label(),
+	limit := checkLimit(k, last != nil)
+	job := turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, files: t.Files, to: by.Label(), limit: limit,
 		with: by.Label() + " did this task and gets your comments." + approving(k, by),
-		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. Stay with the changes below and the code they touch, do not read the rest of the project. " + e.commands() + " " + updates + "\n\n" + brief +
-			"\n\nYour colleague reports:\n" + report + "\n\nChanges:\n" + diff +
-			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. When nobody can do the task here at all, for example the code is not in this folder, put the reason into blocked and leave issues empty, otherwise leave blocked empty. End with a single JSON object: {\"ok\":true,\"blocked\":\"\",\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
+		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. Stay with the changes below and the code they touch, do not read the rest of the project. " + limitNote(limit) + " " + e.commands() + " " + updates + "\n\n" + brief +
+			"\n\nYour colleague reports:\n" + report + "\n\n" + e.passed(w.Tree(ctx)) + "\n\nChanges:\n" + diff + verdictHow}
+	if last != nil {
+		job.small, job.prompt = true, e.again(ctx, w, t, report, last)
+	}
+	r, _, err := runJSON(ctx, e, job,
 		func(r review) error {
 			if r.OK == nil {
 				return errors.New("missing ok")
@@ -519,7 +548,7 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 		case aerr != nil:
 			return review{}, aerr
 		case a == optRetry:
-			return e.review(ctx, w, by, brief, report, t)
+			return e.review(ctx, w, by, brief, report, t, last)
 		case a == optAccept:
 			return review{}, nil
 		}
@@ -608,9 +637,17 @@ func (e *Engine) finalCheck(ctx context.Context, pl project.Plan) (bool, error) 
 	}
 	defer w.Remove()
 	lead := e.available(e.config().Lead)
-	v, _, err := runJSON(ctx, e, turn{who: lead, id: "final", task: "Final check for you", dir: w.Dir, recall: true,
+	limit := checkLimit(lead, false)
+	done := pl.Title + "\n" + pl.Summary + "\n\nFinished tasks:"
+	for _, t := range pl.Tasks {
+		done += fmt.Sprintf("\n- %s (%s): %s", t.ID, t.Agent, t.Title)
+		if len(t.Files) > 0 {
+			done += " · " + strings.Join(t.Files, ", ")
+		}
+	}
+	v, _, err := runJSON(ctx, e, turn{who: lead, id: "final", task: "Final check for you", dir: w.Dir, recall: true, limit: limit,
 		with: "The whole team worked on this plan. You report to the user.",
-		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Verify that they work together and meet the goal, run the tests or the program if you can. Do not re-check every detail. Do not change anything. " + e.commands() + " " + updates + "\n\n" + pl.Markdown() +
+		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Every task was checked in detail, do not do that again. Look only at what no single review could see: whether the parts fit together, for example that one uses what the other really provides, and whether the goal is met as a whole. Do not change anything. " + limitNote(limit) + " " + e.commands() + " " + updates + "\n\n" + e.passed(w.Tree(ctx)) + "\n\n" + done +
 			"\n\n" + e.teamText() + `
 End with a single JSON object:
 {"ok":true,"report":"first sentence: whether it works; then briefly how to run the result and what does not work, if anything","fixes":[{"id":"F1","title":"short name","agent":"neon","role":"","deps":[],"files":["path"],"body":"what exactly to fix and how to verify it"}]}

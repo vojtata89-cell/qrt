@@ -17,6 +17,10 @@ func Git(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func gitIn(ctx context.Context, dir, stdin string, args ...string) (string, error) {
+	return gitEnv(ctx, dir, stdin, nil, args...)
+}
+
+func gitEnv(ctx context.Context, dir, stdin string, env []string, args ...string) (string, error) {
 	base := []string{"-c", "commit.gpgsign=false", "-c", "core.quotepath=false"}
 	if f := ignorePath(); fileExists(f) {
 		base = append(base, "-c", "core.excludesFile="+f)
@@ -24,6 +28,7 @@ func gitIn(ctx context.Context, dir, stdin string, args ...string) (string, erro
 	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "LC_ALL=C")
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var out, errb strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -248,6 +253,48 @@ func (w *Worktree) Diff(ctx context.Context) (string, error) {
 func (w *Worktree) Stat(ctx context.Context) string {
 	s, _ := gitTrim(ctx, w.Dir, "diff", "--no-ext-diff", "--shortstat", w.Base, "HEAD")
 	return s
+}
+
+// Sizes lists the changed files with the number of lines.
+func (w *Worktree) Sizes(ctx context.Context) string {
+	s, _ := gitTrim(ctx, w.Dir, "diff", "--no-ext-diff", "--stat=100", w.Base, "HEAD")
+	return s
+}
+
+// Tip is the last commit of the work.
+func (w *Worktree) Tip() string { return w.tip }
+
+// Since returns what changed after an earlier Tip.
+func (w *Worktree) Since(ctx context.Context, tip string) (string, error) {
+	return Git(ctx, w.Dir, "diff", "--no-ext-diff", tip, "HEAD")
+}
+
+// Snapshot names the content of a folder as it is right now, not committed.
+// It is the same name that Tree gives once exactly this gets committed.
+func Snapshot(ctx context.Context, dir string) string {
+	index, err := gitTrim(ctx, dir, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return ""
+	}
+	tmp, err := os.CreateTemp("", "qrt-index-")
+	if err != nil {
+		return ""
+	}
+	defer os.Remove(tmp.Name())
+	b, err := os.ReadFile(index) // the real one knows the files already, which is faster
+	if err == nil {
+		_, err = tmp.Write(b)
+	}
+	tmp.Close()
+	if err != nil {
+		return ""
+	}
+	env := "GIT_INDEX_FILE=" + tmp.Name()
+	if _, err := gitEnv(ctx, dir, "", []string{env}, "add", "-A"); err != nil {
+		return ""
+	}
+	s, _ := gitEnv(ctx, dir, "", []string{env}, "write-tree")
+	return strings.TrimSpace(s)
 }
 
 // Take brings unfinished work from a branch into the copy, not committed. It
