@@ -1,21 +1,63 @@
 # qrt
 
-A quartet of models, Opus, Neon, Sonnet and Helium, working together in one terminal, built on Claude Code and the Antigravity CLI. It uses the installed `claude` and `agy` apps with your own login, no API keys needed.
+**A team of AI models working together in one terminal.** qrt joins [Claude Code](https://code.claude.com) (Opus and Sonnet) and Google's Antigravity CLI (Neon and Helium). You write what you want, one model plans it, the others build it side by side and check each other's work.
 
-## Start
+![qrt with four models working on a demo project](docs/screenshot.png)
+
+*A demo project with made-up content. Pictures in the terminal need kitty or Ghostty.*
+
+## What it does
+
+- **Plans with you.** `/plan` and an idea: the lead asks questions, another model does the research, and you get a plan split into tasks.
+- **Works in parallel.** Tasks that do not depend on each other run at once. Each one has its own copy of the project (a git worktree), so the models do not overwrite each other.
+- **Reviews everything.** Every task is checked by a different model before it gets into your project.
+- **One shared conversation.** The models know what you told the others, and they write to each other when they need something.
+- **Watches the limits.** It shows how much of your 5-hour and weekly limits is left, moves work away from an app that is running out, and asks before a job gets expensive.
+- **Shows pictures.** Ask for proposals of a design and pick one by its number.
+
+It uses the `claude` and `agy` apps you already have, with your own login. No API keys are needed.
+
+## Install
+
+qrt runs on any Linux distribution, on x86-64 and ARM64. **Windows support is planned for later.**
 
 ```
-./install.sh     # needs Go, builds the app and adds the command qrt
+curl -fsSL https://raw.githubusercontent.com/vojtata89-cell/qrt/main/install.sh | sh
+```
+
+This downloads one file without dependencies to `~/.local/bin/qrt`. Run it again to update. An open window tells you when it still runs the old version.
+
+You also need:
+
+- **git**
+- **Claude Code** (`claude`), installed and logged in, for Opus and Sonnet
+- **Antigravity CLI** (`agy`), installed and logged in, for Neon and Helium
+
+One of the two apps is enough. With Claude Code only, type `/team opus sonnet`, with Antigravity only, `/team neon helium`.
+
+To build it yourself, with [Go](https://go.dev/dl):
+
+```
+git clone https://github.com/vojtata89-cell/qrt.git
+cd qrt
+./install.sh
+```
+
+## First steps
+
+```
 qrt              # or qrt project-folder
 ```
 
-Run `./install.sh` again after an update. An open window tells you when it still runs the old version.
-
 1. `/new name` creates a project in `~/projects`, `/open` opens an existing one.
-2. `/plan idea` starts the questions. Meanwhile another model searches the web and the project.
-3. `/execute` carries out the plan. Agents work in separate copies and review each other.
+2. `/plan idea` starts the questions.
+3. `/execute` carries out the plan.
 
-`/help` shows the other commands.
+For small things just write a message, for example `@sonnet fix the typo in the menu`. The whole team does not pay off there. `/help` shows all commands.
+
+## Before you let it work
+
+The models change files and run commands on your computer. `/permissions` sets what they may do without asking: ask about everything, edit the project freely (the default, unknown commands still ask), or allow everything. Several models at once also use your limits faster than a single one.
 
 ## Screen
 
@@ -65,7 +107,7 @@ Ask for proposals, for example `@opus show me 3 proposals of a new menu`. The mo
 - They write to each other, for example `Sonnet → Opus`. The one who is asked can ask someone else. During `/execute` they can ask for advice too.
 - Sonnet checks Helium and Neon checks Sonnet. Neon also checks code and changes before commits for Opus, and Opus approves from its verdict instead of reading the code itself. Checks stay small: only what the work is about.
 - Opus decides the approach for bigger work and gets called when tests keep failing.
-- Ask "what is Neon doing?" (or "co dělá Neon?") while they work and the app answers itself, right away and without tokens.
+- Ask "what is Neon doing?" while they work and the app answers itself, right away and without tokens.
 - You can write while they work, the message waits for the next step. With `!` at the beginning it interrupts the working model right away, for example `! do not push yet`. `@all hello` asks everyone.
 - Publishing and deleting needs your clear yes. This is an instruction for the models. To be asked by the app itself, set it in `/permissions`.
 
@@ -87,9 +129,7 @@ Ask for proposals, for example `@opus show me 3 proposals of a new menu`. The mo
 - The models are told to start from those places and to look only at the parts they need instead of reading whole files, and to hand over big work in parts.
 - A conversation longer than 200k tokens, or 60k after an hour of silence, is replaced by a new one. The model gets a summary of what was said, so it does not pay for the whole history with every step.
 - Gemini forgets a loaded conversation within minutes, so one over 100k tokens is replaced after 2 minutes of silence, and every research during planning starts a new one.
-- The column shows how much a model read and how much it wrote, and for how long it has been thinking. Long thinking shows nothing else, that is normal. `/status` also shows what everyone is doing now. `/status` says which limit it comes from.
-
-The team does not pay off for small things. It is cheaper to give those to one model, for example `@sonnet fix the typo`.
+- The column shows how much a model read and how much it wrote, and for how long it has been thinking. Long thinking shows nothing else, that is normal. `/status` also shows what everyone is doing now and which limit the tokens come from.
 
 ## Where things are
 
@@ -106,3 +146,7 @@ The permissions you choose apply to projects you open for the first time too. Un
 ```
 go test -race ./...
 ```
+
+---
+
+qrt is an independent project. It is not made or endorsed by Anthropic or Google.
