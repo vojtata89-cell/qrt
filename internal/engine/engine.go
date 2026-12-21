@@ -113,6 +113,7 @@ type Engine struct {
 	speech   string               // a piece of the user's own text, the models answer in its language
 	used     map[agent.Worker]int // tokens used in this job
 	live     []*live
+	notes    []Note
 	mergeMu  sync.Mutex
 	permMu   sync.Mutex // permission requests go one at a time
 	gate     sync.Mutex // held while the user decides whether the work goes on
@@ -123,6 +124,7 @@ func New(p *project.Project, agents map[agent.Kind]agent.Agent, emit func(any)) 
 	e := &Engine{P: p, Agents: agents, emit: emit, freed: make(chan struct{}),
 		tasks: map[string]TaskView{}, uses: loadUsage(), running: map[agent.Kind]int{}, slots: map[agent.Worker][]bool{}, limits: map[agent.Kind]agent.Limits{}}
 	e.loadMemory()
+	e.loadNotes()
 	e.Reload()
 	return e
 }
@@ -416,6 +418,7 @@ type turn struct {
 	prompt  string
 	dir     string
 	session string
+	files   []string // files the work is about, notes about them come first
 	edit    bool
 	web     bool
 	brief   string // the task for someone who takes over without context
@@ -435,7 +438,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	watch := newGuard(ctx, stop)
-	me := &live{t.who, stop}
+	me := newLive(t, stop)
 	e.mu.Lock()
 	e.live = append(e.live, me)
 	e.mu.Unlock()
@@ -483,6 +486,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	}
 	var waitMu sync.Mutex
 	waiting := 0
+	var thought time.Time // when the screen last heard about thinking
 	setWait := func(d int) {
 		waitMu.Lock()
 		defer waitMu.Unlock()
@@ -497,8 +501,13 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	res, err := e.Agents[kind].Run(ctx, req,
 		func(ev agent.Event) {
 			watch.event(ev)
+			me.event(ev)
 			switch ev.Type {
-			case agent.EvThink:
+			case agent.EvThink: // only that it goes on, never what it says
+				if time.Since(thought) > time.Second {
+					thought = time.Now()
+					e.emit(AgentMsg{lane, t.who, t.to, agent.Event{Type: agent.EvThink}})
+				}
 				return
 			case agent.EvSession:
 				if t.chat { // stored at once, so that even a killed app can go on
@@ -540,6 +549,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	}
 	e.spend(t, res)
 	flush()
+	res.Text = e.takeNotes(context.WithoutCancel(ctx), t, me.began, res.Text)
 	waitMu.Lock()
 	st.Status = Done
 	if err != nil && !errors.As(err, &in) {

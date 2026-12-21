@@ -92,7 +92,7 @@ const simpleCommands = "When you run something in the terminal, run simple comma
 // updates keep the user informed in the lower part of the screen
 const updates = "While you work, keep the user posted: before each bigger step and whenever you learn something important, write one or two plain sentences saying what you found and what you do next. No code in these updates."
 
-const leadRules = `Ask thoroughly: 3 to 5 questions per round, each with 2 to 4 options (the user can always write their own answer). Ask about what changes the result: purpose, who will use it, what it must and must not do, look, data, technology, edge cases, how to tell it is done. Do not ask what you can find in the project or what was already said. Put the recommended option first. Always ask in the first two rounds. Fill "research" with a question for deeper research only when an important decision depends on it, otherwise leave it empty, your colleague already does the ordinary searching. When the code the idea is about is in another project of the user and not in this folder, put the name of that project into "project" right away and the app offers to switch there, otherwise leave it empty. Later set "clear" to true, but only when another answer would no longer change the plan. Write simply and without jargon. Do not change anything, only read. ` + simpleCommands
+const leadRules = `Ask thoroughly: 3 to 5 questions per round, each with 2 to 4 options (the user can always write their own answer). Ask about what changes the result: purpose, who will use it, what it must and must not do, look, data, technology, edge cases, how to tell it is done. Do not ask what you can find in the project or what was already said. Put the recommended option first. Always ask in the first two rounds. Fill "research" with a question for deeper research only when an important decision depends on it, otherwise leave it empty, your colleague already does the ordinary searching. When the code the idea is about is in another project of the user and not in this folder, put the name of that project into "project" right away and the app offers to switch there, otherwise leave it empty. Later set "clear" to true, but only when another answer would no longer change the plan. Write simply and without jargon. Do not change anything, only read.`
 
 const helperShape = updates + ` End with a single JSON object:
 {"understanding":"2 to 4 sentences, how you understand the idea now","findings":["specific finding, with the name of the site if it is from the web"],"questions":["what else your colleague should ask the user"]}
@@ -364,14 +364,14 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 	var bg <-chan helperOut
 	if p.last.Understanding == "" {
 		bg = p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+
-			"\n\nYour colleague is asking the user questions. Meanwhile, go through the project in the current folder and search the web: similar solutions, suitable libraries, current versions, limits and risks. "+cheap+" The details come later with the user's answers. Do not change anything. "+simpleCommands+"\n"+helperShape)
+			"\n\nYour colleague is asking the user questions. Meanwhile, go through the project in the current folder and search the web: similar solutions, suitable libraries, current versions, limits and risks. "+cheap+" The details come later with the user's answers. Do not change anything. "+p.e.commands()+"\n"+helperShape)
 	}
 	prompt := "You help the user clarify an idea that will then become a plan for a team of AI agents.\n\nIdea:\n" +
 		p.idea + "\n\nThe project is in the current folder, take a quick look around. "
 	if p.round > 0 {
 		prompt += fmt.Sprintf("\n\nThe planning was interrupted after round %d and goes on now. Do not ask again what is answered here:\n%s\nWhat your colleague found:\n%s\n", p.round, p.transcript.String(), p.last.text())
 	}
-	prompt += leadRules + "\n" + leadShape
+	prompt += leadRules + " " + e.commands() + "\n" + leadShape
 	for round := p.round + 1; ; round++ {
 		e.emit(PhaseMsg{fmt.Sprintf("planning · round %d", round)})
 		r, s, err := runJSON(ctx, e, turn{who: p.lead, task: "Questions for you", dir: p.leadDir, recall: true, with: p.partners(), session: p.leadSession, prompt: prompt},
@@ -450,21 +450,21 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 		// the helper says how it understands things now and the lead compares both views
 		h := p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+"\n\nAll answers so far, the newest are last:\n"+p.transcript.String()+
 			"\nWhat you already found, do not verify or repeat it:\n"+p.last.text()+
-			"\nWork out what the user wants again, with the newest answers. Search only for what newly follows from them. "+cheap+" Do not change anything. "+simpleCommands+"\n"+helperShape)
+			"\nWork out what the user wants again, with the newest answers. Search only for what newly follows from them. "+cheap+" Do not change anything. "+p.e.commands()+"\n"+helperShape)
 		if err := p.take(ctx, h); err != nil {
 			return "", err
 		}
 		// deeper research runs only when the lead asked for it
 		if bg = nil; r.Research != "" {
 			bg = p.research(ctx, e.pick(p.lead, agent.Neon, agent.Helium, agent.Sonnet, agent.Opus), "We are planning this idea with the user:\n"+p.idea+"\n\nAnswers so far:\n"+p.transcript.String()+
-				"\nLook deeply into this, on the web and in the project: "+r.Research+"\nOpen what the question needs and nothing else, search with grep instead of reading whole files. Do not change anything. "+simpleCommands+"\n"+helperShape)
+				"\nLook deeply into this, on the web and in the project: "+r.Research+"\nOpen what the question needs and nothing else, search with grep instead of reading whole files. Do not change anything. "+p.e.commands()+"\n"+helperShape)
 		}
 		prompt = "The user's answers:\n" + qa.String()
 		if p.help != "" {
 			prompt += "\nYour colleague " + p.help.Label() + " reports:\n" + p.last.text() +
 				"\nFirst settle your own understanding, then compare it with your colleague's. Put every difference that changes the result into conflicts and ask about it. "
 		}
-		prompt += "\n" + leadRules + "\n" + leadShape
+		prompt += "\n" + leadRules + " " + e.commands() + "\n" + leadShape
 	}
 }
 
@@ -516,6 +516,8 @@ Rules:
 - At most %d of opus and sonnet and %d of neon and helium work at the same time. Another model then reviews every task.
 - Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Still, let whatever can run in parallel.
 - Do not plan a final verification and do not write rules about commits, the app takes care of both.
+- No task should be so big that one model must keep more than about ten files or 1500 changed lines in mind. Split it where the parts make sense alone.
+- Name the exact places (file and function) you already know in the body of a task, so that nobody has to look for them again.
 - Put the biggest work first. A small task may run beside it, but nothing waits for a small task it does not really need. A task depends on another one only when it needs its result.
 - Tasks that do not depend on each other must not change the same files. Put the shared base into the first task.
 - Every task must make sense on its own, the agent sees only the summary and its own task.

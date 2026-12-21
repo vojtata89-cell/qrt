@@ -52,6 +52,19 @@ func (a *App) statusView(h int) []string {
 				fit(dim.Render(fmt.Sprintf("%7s", short(t.Tokens))), 9) + "  " + st.Render(note))
 		}
 	}
+	if now := a.e.Now(); len(now) > 0 {
+		add("")
+		for _, s := range now {
+			for i, l := range strings.Split(s, "\n") {
+				if i > 0 {
+					l = "  " + dim.Render(agent.Clean(l))
+				} else {
+					l = blue.Render("● ") + fg.Render(agent.Clean(l))
+				}
+				add(l)
+			}
+		}
+	}
 	add("")
 	add(dim.Render(fit("tokens", 10) + fmt.Sprintf("%10s%10s%10s   %s", "this plan", "today", "7 days", "taken from")))
 	for _, w := range agent.Workers {

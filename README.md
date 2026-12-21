@@ -59,6 +59,7 @@ When a task fails review twice, a stronger model takes over. When an app has les
 - They write to each other, for example `Sonnet → Opus`. The one who is asked can ask someone else. During `/execute` they can ask for advice too.
 - Sonnet and Helium check each other. Neon checks code and changes before commits for Opus, and Opus approves from its verdict instead of reading the code itself. Checks stay small: only what the work is about.
 - Opus decides the approach for bigger work and gets called when tests keep failing.
+- Ask "what is Neon doing?" (or "co dělá Neon?") while they work and the app answers itself, right away and without tokens.
 - You can write while they work, the message waits for the next step. With `!` at the beginning it interrupts the working model right away, for example `! do not push yet`. `@all hello` asks everyone.
 - Publishing and deleting needs your clear yes. This is an instruction for the models. To be asked by the app itself, set it in `/permissions`.
 
@@ -73,9 +74,11 @@ When a task fails review twice, a stronger model takes over. When an app has les
 
 ### Saving the limit
 
+- Whoever changes files leaves short notes: which file and function, what it does now, how to check it. Colleagues get them, and so does the same model in a new conversation, instead of reading the code again. When the file changes later, the note is marked as old.
+- The models are told to start from those places and to search with grep instead of reading whole files, and to hand over big work in parts.
 - A conversation longer than 200k tokens, or 60k after an hour of silence, is replaced by a new one. The model gets a summary of what was said, so it does not pay for the whole history with every step.
 - Gemini forgets a loaded conversation within minutes, so one over 100k tokens is replaced after 2 minutes of silence, and every research during planning starts a new one.
-- The column shows how much a model read and how much it wrote. `/status` says which limit it comes from.
+- The column shows how much a model read and how much it wrote, and for how long it has been thinking. Long thinking shows nothing else, that is normal. `/status` also shows what everyone is doing now. `/status` says which limit it comes from.
 
 The team does not pay off for small things. It is cheaper to give those to one model, for example `@sonnet fix the typo`.
 
@@ -84,7 +87,7 @@ The team does not pay off for small things. It is cheaper to give those to one m
 - `.qrt/plan.md`: the plan, can be edited by hand
 - `.qrt/roles/*.md`: your own roles, the header can set `agent` and `model`
 - `.qrt/commands/*.md`: your own commands, `$ARGS` is replaced by the text after the command
-- `~/.config/qrt/`: models, permissions, the conversation of each project and spent tokens
+- `~/.config/qrt/`: models, permissions, the conversation and notes of each project and spent tokens
 - `~/.cache/qrt/`: temporary working copies and temporary files of the models, cleaned after a day
 
 The permissions you choose apply to projects you open for the first time too. Unfinished work stays in a branch named `qrt/<task>-<number>` until the task is done.

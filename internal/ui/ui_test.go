@@ -536,8 +536,19 @@ func TestColumnTellsWhatIsNext(t *testing.T) {
 	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "read 162k · wrote 41k") {
 		t.Error(s)
 	}
-	a.lane("neon-1").heard = time.Now().Add(-5 * time.Minute)
-	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "Quiet for 5 minutes") {
+	// long thinking shows how long it takes, a pause without any sign of life warns
+	l := a.lane("neon-1")
+	l.quiet = time.Now().Add(-5 * time.Minute)
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "Thinking · 05:0") || strings.Contains(s, "Quiet") {
+		t.Error(s)
+	}
+	quiet := l.quiet
+	a.apply(engine.AgentMsg{Lane: "neon-1", Who: agent.Neon, Event: agent.Event{Type: agent.EvThink}})
+	if l.quiet != quiet || time.Since(l.heard) > time.Second {
+		t.Error("thinking must count as a sign of life and not as a step")
+	}
+	l.heard = time.Now().Add(-12 * time.Minute)
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "Quiet for 12 minutes") {
 		t.Error(s)
 	}
 }
@@ -578,5 +589,17 @@ func TestSwitchGoesOnThere(t *testing.T) {
 	a.apply(engine.SwitchMsg{Dir: p.Dir})
 	if a.apply(engine.JobDoneMsg{Err: context.Canceled}); a.next != nil {
 		t.Fatal("a stopped job still switches")
+	}
+}
+
+// Notes for colleagues are not for the user.
+func TestNotesAreHidden(t *testing.T) {
+	a := app(t)
+	a.apply(engine.LaneMsg{ID: "neon-1", Kind: agent.Gemini, Who: agent.Neon, Status: engine.Working})
+	a.apply(engine.AgentMsg{Lane: "neon-1", Who: agent.Neon, Event: agent.Event{Type: agent.EvText, Text: "All done.\n@note: main.go · run · starts it\n@opus: have a look\n"}})
+	a.apply(engine.LaneMsg{ID: "neon-1", Kind: agent.Gemini, Who: agent.Neon, Status: engine.Done})
+	s := screen(a)
+	if strings.Contains(s, "starts it") || !strings.Contains(s, "All done.") || !strings.Contains(s, "have a look") {
+		t.Error(s)
 	}
 }

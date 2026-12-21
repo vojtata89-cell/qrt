@@ -223,6 +223,13 @@ func (e *Engine) digest(news []Said, me agent.Worker) string {
 func (e *Engine) context(w agent.Worker) string {
 	about := e.about(w)
 	e.mu.Lock()
+	since := e.mem.Heard[w]
+	if e.mem.Chat[w] == "" {
+		since = time.Time{}
+	}
+	e.mu.Unlock()
+	notes := e.notesText(e.P.Dir, w, since, nil)
+	e.mu.Lock()
 	defer e.mu.Unlock()
 	var b strings.Builder
 	if e.mem.Told[w] != about {
@@ -243,6 +250,9 @@ func (e *Engine) context(w agent.Worker) string {
 	e.mem.Heard[w] = time.Now()
 	if d := e.digest(news, w); d != "" {
 		b.WriteString("The shared conversation since your last message. It covers planning, chat and work on tasks:\n" + d + "\n")
+	}
+	if notes != "" {
+		b.WriteString(notes + "\n")
 	}
 	if b.Len() > 0 {
 		b.WriteString("The message for you:\n")

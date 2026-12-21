@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"qrt/internal/agent"
 	"qrt/internal/project"
@@ -128,6 +129,13 @@ func (e *Engine) where(t turn) string {
 		}
 		e.mu.Unlock()
 	}
+	b.WriteString("\n" + reading)
+	if n := e.notesText(t.dir, t.who, time.Time{}, t.files); n != "" {
+		b.WriteString("\n" + n)
+	}
+	if t.edit {
+		b.WriteString("\n" + noteHow)
+	}
 	return b.String()
 }
 
@@ -242,10 +250,11 @@ func (e *Engine) about(me agent.Worker) string {
 		}
 		b.WriteString(checking(cfg, me))
 		b.WriteString(`- When the user wants you to consult others or work together, really write to them, in this answer. Do not only promise it and do not decide for them.
-- Tell a colleague everything they need: what the user wants, where the code is, what is done and what exactly you want back. They may change files in the project, only one of you works at a time.
+- Tell a colleague everything they need: what the user wants, the exact places (file and function) you know, what is done and what exactly you want back. Give big work in parts that make sense alone, one message for each, because a long conversation is expensive. They may change files in the project, only one of you works at a time.
 - Answer simple questions and do small things alone, every message uses up the user's limit. Never claim that you talked to someone when you did not.
 `)
 	}
+	b.WriteString("\n" + reading + " " + e.commands() + "\n" + noteHow + "\n")
 	b.WriteString("\nOnly the user can type app commands, you can only recommend them. When the user asks how to change something in qrt, such as the team, models, lead or permissions, " +
 		"answer from this list and do not search the project for it:\n" + e.Help +
 		"\nThe plan, if there is one, is in .qrt/plan.md. When a task of it gets finished here in the conversation and its check is done, end your answer with a line such as @plan: T1 done, so that /execute does not do it again. Do not edit the status in the file yourself. Work that needs several people for longer is better done with /plan and /execute.")

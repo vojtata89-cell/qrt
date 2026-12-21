@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Git runs git in a folder and returns its output.
@@ -123,6 +124,26 @@ func (p *Project) Dirty(ctx context.Context) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// ChangedSince lists files in a folder that are not committed and were written
+// after the given time.
+func ChangedSince(ctx context.Context, dir string, t time.Time) []string {
+	s, err := Git(ctx, dir, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ".", notData)
+	if err != nil {
+		return nil
+	}
+	t = t.Add(-20 * time.Millisecond) // file systems keep a slightly older time
+	var out []string
+	for _, l := range strings.Split(s, "\x00") {
+		if len(l) <= 3 {
+			continue
+		}
+		if st, err := os.Stat(filepath.Join(dir, l[3:])); err == nil && st.Mode().IsRegular() && !st.ModTime().Before(t) {
+			out = append(out, l[3:])
+		}
+	}
+	return out
 }
 
 func (p *Project) CommitAll(ctx context.Context, msg string) error {

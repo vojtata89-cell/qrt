@@ -332,8 +332,8 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		brief += "\nFiles: " + strings.Join(t.Files, ", ")
 	}
 	msg := t.ID + ": " + t.Title
-	work := turn{who: t.Agent, web: true, brief: brief, id: t.ID, with: e.crew(t), role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, edit: true,
-		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + blockedHow + " " + simpleCommands + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
+	work := turn{who: t.Agent, web: true, brief: brief, id: t.ID, with: e.crew(t), role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, files: t.Files, edit: true,
+		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + blockedHow + " " + e.commands() + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
 	if from != "" {
 		work.prompt += startedNote
 		msg := msg + " (continues from the unfinished work)"
@@ -492,9 +492,9 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 		diff = w.Stat(ctx) + "\nThis is only the summary. Open just the few places that look risky with git diff " + w.Base + " HEAD -- <file>."
 	}
 	e.log(by.Label(), k.Label(), "please review %s", t.ID)
-	r, _, err := runJSON(ctx, e, turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, to: by.Label(),
+	r, _, err := runJSON(ctx, e, turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, files: t.Files, to: by.Label(),
 		with: by.Label() + " did this task and gets your comments." + approving(k, by),
-		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. Stay with the changes below and the code they touch, do not read the rest of the project. " + simpleCommands + " " + updates + "\n\n" + brief +
+		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. Stay with the changes below and the code they touch, do not read the rest of the project. " + e.commands() + " " + updates + "\n\n" + brief +
 			"\n\nYour colleague reports:\n" + report + "\n\nChanges:\n" + diff +
 			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. When nobody can do the task here at all, for example the code is not in this folder, put the reason into blocked and leave issues empty, otherwise leave blocked empty. End with a single JSON object: {\"ok\":true,\"blocked\":\"\",\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
 		func(r review) error {
@@ -610,7 +610,7 @@ func (e *Engine) finalCheck(ctx context.Context, pl project.Plan) (bool, error) 
 	lead := e.available(e.config().Lead)
 	v, _, err := runJSON(ctx, e, turn{who: lead, id: "final", task: "Final check for you", dir: w.Dir, recall: true,
 		with: "The whole team worked on this plan. You report to the user.",
-		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Verify that they work together and meet the goal, run the tests or the program if you can. Do not re-check every detail. Do not change anything. " + simpleCommands + " " + updates + "\n\n" + pl.Markdown() +
+		prompt: "All tasks of the plan are done, reviewed one by one and joined in the current folder. Verify that they work together and meet the goal, run the tests or the program if you can. Do not re-check every detail. Do not change anything. " + e.commands() + " " + updates + "\n\n" + pl.Markdown() +
 			"\n\n" + e.teamText() + `
 End with a single JSON object:
 {"ok":true,"report":"first sentence: whether it works; then briefly how to run the result and what does not work, if anything","fixes":[{"id":"F1","title":"short name","agent":"neon","role":"","deps":[],"files":["path"],"body":"what exactly to fix and how to verify it"}]}

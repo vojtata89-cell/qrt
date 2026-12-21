@@ -289,7 +289,7 @@ func (a *App) apply(m any) tea.Cmd {
 		if m.Event.Type == agent.EvText {
 			a.feed.write(m.Lane, m.Who, m.To, m.Event.Text)
 			if l := a.lane(m.Lane); l != nil {
-				l.heard = time.Now()
+				l.heard, l.quiet = time.Now(), time.Now()
 			}
 		} else if l := a.lane(m.Lane); l != nil {
 			l.event(m.Event)

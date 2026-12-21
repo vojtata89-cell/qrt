@@ -116,6 +116,7 @@ type lane struct {
 	steps  int
 	began  time.Time
 	heard  time.Time // the last sign of life
+	quiet  time.Time // since when there is nothing to see
 	next   string    // the next task and why it waits
 	scroll int       // how many lines the view is above the end
 }
@@ -135,7 +136,7 @@ func (l *lane) status(m engine.LaneMsg) {
 	was := l.active()
 	l.LaneMsg = m
 	if l.active() && !was {
-		l.tokens, l.wrote, l.steps, l.began, l.heard = 0, 0, 0, time.Now(), time.Now()
+		l.tokens, l.wrote, l.steps, l.began, l.heard, l.quiet = 0, 0, 0, time.Now(), time.Now(), time.Now()
 		t := m.Task
 		if t == "" {
 			t = "Chat"
@@ -164,6 +165,9 @@ func (l *lane) status(m engine.LaneMsg) {
 
 func (l *lane) event(ev agent.Event) {
 	l.heard = time.Now()
+	if ev.Type == agent.EvToolStart || ev.Type == agent.EvToolEnd {
+		l.quiet = time.Now()
+	}
 	switch ev.Type {
 	case agent.EvToolStart:
 		l.steps++
@@ -193,10 +197,14 @@ func (l *lane) doing() string {
 			return ""
 		}
 	}
-	if q := time.Since(l.heard); q > 3*time.Minute {
+	if q := time.Since(l.heard); q > 10*time.Minute {
 		return warn.Render(fmt.Sprintf("● Quiet for %d minutes", int(q.Minutes())))
 	}
-	return blue.Render("● ") + fg.Render("Thinking")
+	s := blue.Render("● ") + fg.Render("Thinking")
+	if q := time.Since(l.quiet); q >= 2*time.Second {
+		s += dim.Render(" · " + clock(q))
+	}
+	return s
 }
 
 // view draws the column at exactly w × h.

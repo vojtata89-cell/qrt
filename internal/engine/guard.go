@@ -141,12 +141,6 @@ func (g *guard) ask(d int) {
 	g.mu.Unlock()
 }
 
-// live is a model that is working right now.
-type live struct {
-	who  agent.Worker
-	stop context.CancelCauseFunc
-}
-
 // Interrupt hands a message to a working model at once: it is stopped and
 // continues in the same conversation with the message. When the wanted model
 // is not working, whoever works gets it. It returns who that was.

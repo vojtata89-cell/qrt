@@ -97,6 +97,9 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 				to, text = a.p.Config.Members(), rest
 			}
 		}
+		if a.e.Answer(text) { // the app knows it, no model has to be asked
+			return nil, true
+		}
 		if urgent {
 			if w, ok := a.e.Interrupt(to[0], text); ok {
 				a.say("delivered to " + w.Label() + " right away")
