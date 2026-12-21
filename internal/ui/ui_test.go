@@ -321,6 +321,20 @@ func TestEffortPerModel(t *testing.T) {
 	}
 }
 
+// /model opus offers 5.6 and 5.5 first, so switching is one or two keys.
+func TestSwitchOpus(t *testing.T) {
+	a := app(t)
+	a.models[agent.Claude] = []string{"default", "opus", "sonnet", "claude-opus-5-5"}
+	press(a, "/model opus", "enter", "down", "enter")
+	if m := a.p.Config.Team[agent.Opus]; m != "claude-opus-5-5" {
+		t.Fatal(m)
+	}
+	press(a, "/model opus", "enter", "enter")
+	if m := a.p.Config.Team[agent.Opus]; m != "claude-opus-5-6" {
+		t.Fatal(m)
+	}
+}
+
 // find returns where a text is on the screen.
 func find(t *testing.T, a *App, s string) (x, y int) {
 	t.Helper()

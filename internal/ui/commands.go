@@ -384,6 +384,9 @@ func (a *App) model(args []string) bool {
 			a.fail(errors.New("the model list did not load, type the model by hand"))
 			return false
 		}
+		if w == agent.Opus {
+			list = opusFirst(list)
+		}
 		a.pick(w.Label()+": "+w.Duty(), "Default: "+agent.DefaultModels[w]+"\nNow: "+a.p.Config.Team[w], []engine.Question{{Options: options(list...)}},
 			func(r engine.Reply) tea.Cmd { a.model([]string{string(w), first(r, 0)}); return nil })
 		return true
@@ -401,6 +404,18 @@ func (a *App) model(args []string) bool {
 	a.save()
 	a.note("%s now uses %s", w.Label(), m)
 	return true
+}
+
+// opusFirst puts the two Opus versions worth switching between on top. Claude
+// Code lists the newest one only under its alias, which qrt does not use.
+func opusFirst(list []string) []string {
+	out := []string{agent.DefaultModels[agent.Opus], "claude-opus-5-5"}
+	for _, m := range list {
+		if m != "opus" && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // effort sets how much a member thinks: /effort helium high, /effort all low.
