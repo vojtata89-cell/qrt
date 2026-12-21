@@ -866,16 +866,16 @@ func TestNeonWritesBiggerCode(t *testing.T) {
 }
 
 // The roles the user chose: Opus plans and approves Neon, Neon writes the
-// biggest code, Sonnet medium code, Helium searches, and they check each other.
+// biggest code, Sonnet medium code, Helium searches. Sonnet checks Helium, Neon checks Sonnet.
 func TestTeamRoles(t *testing.T) {
 	r := setup(t)
 	for w, x := range map[agent.Worker]string{agent.Opus: "approve it or ask for a small change", agent.Helium: "let Sonnet check it",
-		agent.Sonnet: "let Helium check it", agent.Neon: "approves what you write"} {
+		agent.Sonnet: "let Neon check it", agent.Neon: "approves what you write"} {
 		if !strings.Contains(r.e.about(w), x) {
 			t.Errorf("%s does not know its part", w)
 		}
 	}
-	for w, want := range map[agent.Worker]agent.Worker{agent.Sonnet: agent.Helium, agent.Helium: agent.Sonnet, agent.Neon: agent.Opus, agent.Opus: agent.Neon} {
+	for w, want := range map[agent.Worker]agent.Worker{agent.Sonnet: agent.Neon, agent.Helium: agent.Sonnet, agent.Neon: agent.Opus, agent.Opus: agent.Neon} {
 		if got := r.e.reviewer(w); got != want {
 			t.Errorf("%s is checked by %s", w, got)
 		}
@@ -951,7 +951,7 @@ func TestRolesInSmallerTeams(t *testing.T) {
 		without []string
 	}{
 		{[]agent.Worker{agent.Sonnet}, agent.Opus, []string{"small edits to Helium", "medium and the biggest code to Neon"}, []string{"Sonnet and Helium", "check each other"}},
-		{[]agent.Worker{agent.Neon}, agent.Opus, []string{"medium code and finishing touches to Sonnet", "small edits to Helium", "Work of Sonnet and Helium comes checked"}, []string{"Neon checks", "to Neon"}},
+		{[]agent.Worker{agent.Neon}, agent.Opus, []string{"medium code and finishing touches to Sonnet", "small edits to Helium", "Work of Helium comes checked by Sonnet"}, []string{"Neon checks", "to Neon"}},
 		{nil, agent.Helium, []string{"hand medium code to Sonnet", "hand it to Neon"}, []string{"Medium code is yours"}},
 		{[]agent.Worker{agent.Sonnet}, agent.Helium, []string{"hand it to Neon"}, []string{"to Sonnet"}},
 		{[]agent.Worker{agent.Helium}, agent.Sonnet, []string{"Medium code is yours", "hand it to Neon"}, []string{"let Helium check"}},

@@ -49,24 +49,22 @@ func (w Worker) Duty() string {
 	case Opus:
 		return "the main planner: plans, decides the approach, does the most complex tasks, approves the work of Neon and adjusts it a little, checks the final result"
 	case Neon:
-		return "writes and checks the biggest code: new features, larger changes, whole modules; deeper research"
+		return "writes the biggest code: new features, larger changes, whole modules; checks the work of Sonnet; deeper research"
 	case Sonnet:
 		return "writes medium code: well-defined features and fixes in a few files, finishing and connecting what others started, tests; checks the work of Helium"
 	}
-	return "web search and research, searching in the project, small code edits, running tests; checks the work of Sonnet"
+	return "web search and research, searching in the project, small code edits, running tests"
 }
 
 // Reviewer returns who checks the member's work, always another model.
-// Sonnet and Helium check each other to save the stronger models, Opus approves
-// what Neon writes, and Neon checks the rare task of Opus.
+// Nobody is checked by a weaker one except Opus: Sonnet checks Helium, Neon
+// checks Sonnet and the rare task of Opus, and Opus approves what Neon writes.
 func (w Worker) Reviewer() Worker {
 	switch w {
-	case Opus:
+	case Opus, Sonnet:
 		return Neon
 	case Neon:
 		return Opus
-	case Sonnet:
-		return Helium
 	}
 	return Sonnet
 }

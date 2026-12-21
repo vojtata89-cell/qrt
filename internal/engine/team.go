@@ -179,10 +179,9 @@ const narrowCheck = "open only the places you are pointed to, a few dozen lines 
 func checking(cfg project.Config, me agent.Worker) string {
 	s := "- A check verifies only what the work is about: " + narrowCheck + " It answers with a short verdict: what is wrong and how it should be, the rest is fine in one sentence.\n"
 	on := func(w agent.Worker) bool { return cfg.On(w) && w != me && w != cfg.Lead }
-	pair := map[agent.Worker]agent.Worker{agent.Sonnet: agent.Helium, agent.Helium: agent.Sonnet}
-	if other, ok := pair[me]; ok && me != cfg.Lead {
+	if other := me.Reviewer(); (me == agent.Sonnet || me == agent.Helium) && me != cfg.Lead {
 		if on(other) {
-			s += "- You and " + other.Label() + " check each other. When you finish your work, let " + other.Label() +
+			s += "- " + other.Label() + " checks your work. When you finish it, let " + other.Label() +
 				" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, and when " + other.Label() + " asked you for the work.\n"
 		}
 		if me == agent.Sonnet {
@@ -225,8 +224,11 @@ func checking(cfg project.Config, me agent.Worker) string {
 		s += "- Reading code and diffs costs the most, so do not do it yourself. When something needs checking, such as changes before a commit or before publishing, or work someone brings, send it to Neon with what to look at. Neon checks it and you decide from its verdict, the summary of changes (git diff --stat) and what the authors report. Open code yourself only at the few places Neon marks as doubtful.\n" +
 			"- When Neon brings its own work, approve it or ask for a small change. Do not redo it and do not read all of it again.\n"
 	}
+	if on(agent.Sonnet) && on(agent.Neon) {
+		s += "- Work of Sonnet comes checked by Neon, build on it.\n"
+	}
 	if both {
-		s += "- Work of Sonnet and Helium comes checked by the other one, build on it.\n"
+		s += "- Work of Helium comes checked by Sonnet, build on it.\n"
 	}
 	return s
 }
