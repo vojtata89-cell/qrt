@@ -336,3 +336,60 @@ func TestTempIsCleaned(t *testing.T) {
 		t.Error("old temporary files must go, new ones stay")
 	}
 }
+
+// A command on the second line must not hide behind a removed redirect, and
+// allowing one exact command must not allow longer ones.
+func TestRulesDoNotWiden(t *testing.T) {
+	c := Config{Permissions: PermEdit, Allow: []string{Exactly("rm build"), Exactly("a; b"), "go test"}}
+	for cmd, want := range map[string]bool{
+		"echo hi\n>/dev/null rm -rf x": false, "echo hi >/dev/null": true,
+		"rm build": true, " rm build ": true, "ls && rm build": true, "a; b": true,
+		"rm build ../other": false, "rm builds": false, "go test ./...": true,
+	} {
+		if c.Allowed(cmd) != want {
+			t.Errorf("%q allowed: %v", cmd, !want)
+		}
+	}
+}
+
+func TestOverlaps(t *testing.T) {
+	for _, x := range []struct {
+		a, b string
+		want bool
+	}{{"./a.go", "a.go", true}, {"src/", "src/a.go", true}, {"src/*.go", "src/a.go", true}, {".", "a.go", true}, {"src/a.go", "src/ab.go", false}, {"src/*.go", "web/a.js", false}} {
+		if got := (Task{Files: []string{x.a}}).Overlaps(Task{Files: []string{x.b}}); got != x.want {
+			t.Errorf("%s and %s: %v", x.a, x.b, got)
+		}
+	}
+}
+
+// Work an agent took back stays away, and the user's own look of diffs does
+// not break moving changes.
+func TestWorktreeTakesBack(t *testing.T) {
+	p, ctx := env(t), context.Background()
+	Git(ctx, p.Dir, "config", "color.ui", "always")
+	Git(ctx, p.Dir, "config", "diff.noprefix", "true")
+	w, err := p.NewWorktree(ctx, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Remove()
+	write(t, w.Dir, "bad.txt", "bad")
+	if ok, err := w.Commit(ctx, "1"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	os.Remove(filepath.Join(w.Dir, "bad.txt"))
+	if ok, err := w.Commit(ctx, "2"); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if w.Reset(ctx); read(w.Dir, "bad.txt") != "" {
+		t.Error("removed work came back")
+	}
+	write(t, w.Dir, "good.txt", "good\n")
+	if ok, err := w.Commit(ctx, "3"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := w.Apply(ctx); err != nil || read(p.Dir, "good.txt") != "good\n" {
+		t.Error("the change did not arrive", err)
+	}
+}

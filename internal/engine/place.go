@@ -199,7 +199,7 @@ func (p *planner) elsewhere(ctx context.Context, dir string) (bool, error) {
 	if err := setAside(path); err != nil {
 		return false, err
 	}
-	if err := os.WriteFile(path, b, 0o600); err != nil {
+	if err := project.WriteFile(path, b); err != nil {
 		return false, err
 	}
 	e.emit(SwitchMsg{Dir: dir})

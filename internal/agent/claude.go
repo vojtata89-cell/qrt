@@ -323,11 +323,15 @@ func (c ClaudeCLI) query(ctx context.Context, subtype string, out any) error {
 		return err
 	}
 	defer p.stop()
-	for _, st := range []string{"initialize", subtype} {
-		p.send(map[string]any{"type": "control_request", "request_id": st, "request": map[string]any{"subtype": st}})
-		if st == subtype {
-			break
-		}
+	ask := func(what string) error {
+		return p.send(map[string]any{"type": "control_request", "request_id": what, "request": map[string]any{"subtype": what}})
+	}
+	err = ask("initialize")
+	if err == nil && subtype != "initialize" {
+		err = ask(subtype)
+	}
+	if err != nil {
+		return p.exitError(ctx, err)
 	}
 	for {
 		b, err := p.read()

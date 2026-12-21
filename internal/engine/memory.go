@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"qrt/internal/agent"
+	"qrt/internal/project"
 )
 
 // Said is one message of the shared conversation. Planning, chat and work on
@@ -121,7 +122,7 @@ func (e *Engine) loadMemory() {
 // saveMemory must be called with the lock held.
 func (e *Engine) saveMemory() {
 	if b, err := json.Marshal(e.mem); err == nil {
-		os.WriteFile(e.P.StatePath("state.json"), b, 0o600)
+		project.WriteFile(e.P.StatePath("state.json"), b)
 	}
 }
 

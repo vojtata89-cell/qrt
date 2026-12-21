@@ -84,7 +84,29 @@ type Window struct {
 	Reset time.Time
 }
 
+// At is how much of the window is used at a time, after its reset nothing is.
+func (w Window) At(now time.Time) float64 {
+	if !w.Known || (!w.Reset.IsZero() && now.After(w.Reset)) {
+		return 0
+	}
+	return w.Used
+}
+
 type Limits struct{ FiveHour, Week Window }
+
+// With returns the limits updated by newer ones, what those do not know stays.
+func (l Limits) With(n Limits) Limits {
+	if n.FiveHour.Known {
+		l.FiveHour = n.FiveHour
+	}
+	if n.Week.Known {
+		l.Week = n.Week
+	}
+	return l
+}
+
+// Used is how used up the fuller of the two windows is.
+func (l Limits) Used() float64 { return max(l.FiveHour.At(time.Now()), l.Week.At(time.Now())) }
 
 type PermKind int
 

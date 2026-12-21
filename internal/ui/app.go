@@ -310,14 +310,7 @@ func (a *App) apply(m any) tea.Cmd {
 		if a.e != nil {
 			a.e.SetLimits(m.Kind, m.Limits)
 		}
-		old := a.limits[m.Kind]
-		if m.Limits.FiveHour.Known {
-			old.FiveHour = m.Limits.FiveHour
-		}
-		if m.Limits.Week.Known {
-			old.Week = m.Limits.Week
-		}
-		a.limits[m.Kind] = old
+		a.limits[m.Kind] = a.limits[m.Kind].With(m.Limits)
 	case engine.LogMsg:
 		a.addLog(m)
 	case engine.FlashMsg:
@@ -411,6 +404,12 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.err != nil {
 			a.next = nil
 			a.fail(m.err)
+			break
+		}
+		if a.busy() { // work began while the folder was opening
+			m.p.Close()
+			a.next = nil
+			a.fail(engine.ErrBusy)
 			break
 		}
 		if a.p != nil {

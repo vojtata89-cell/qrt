@@ -139,7 +139,7 @@ func (e *Engine) takeNotes(ctx context.Context, t turn, began time.Time, text st
 		e.mu.Lock()
 		e.notes = joinNotes(e.notes, fresh)
 		if b, err := json.Marshal(e.notes); err == nil {
-			os.WriteFile(e.P.StatePath("notes.json"), b, 0o600)
+			project.WriteFile(e.P.StatePath("notes.json"), b)
 		}
 		e.mu.Unlock()
 	}

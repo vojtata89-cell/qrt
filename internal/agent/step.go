@@ -16,10 +16,11 @@ var testCommand = regexp.MustCompile(`\b(unittest|pytest|jest|vitest|playwright|
 
 func isTest(cmd string) bool { return testCommand.MatchString(cmd) }
 
+var inline = regexp.MustCompile(`\s-(c|e)\s|<<|--eval`)
+
 // shortCommand returns the command unless it carries a program inside.
 func shortCommand(cmd string) string {
 	cmd = strings.TrimSpace(Clean(cmd))
-	inline := regexp.MustCompile(`\s-(c|e)\s|<<|--eval`)
 	if strings.Contains(cmd, "\n") || inline.MatchString(cmd) {
 		name, _, _ := strings.Cut(strings.TrimSpace(cmd), " ")
 		return "inline " + name + " script"

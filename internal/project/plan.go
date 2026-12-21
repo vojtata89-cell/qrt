@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -50,11 +51,19 @@ func (p Plan) Markdown() string {
 	return b.String()
 }
 
+// place is a planned path in one form. A pattern stands for its whole folder.
+func place(file string) string {
+	if i := strings.IndexAny(file, "*?["); i >= 0 {
+		file = file[:strings.LastIndexByte(file[:i], '/')+1]
+	}
+	return path.Clean(file)
+}
+
 // Overlaps says whether two tasks change the same files.
 func (t Task) Overlaps(o Task) bool {
 	for _, a := range t.Files {
 		for _, b := range o.Files {
-			if a == b || strings.HasPrefix(a, strings.TrimSuffix(b, "/")+"/") || strings.HasPrefix(b, strings.TrimSuffix(a, "/")+"/") {
+			if a, b := place(a), place(b); a == b || a == "." || b == "." || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
 				return true
 			}
 		}
@@ -240,7 +249,7 @@ func (p *Project) LoadPlan() (Plan, error) {
 }
 
 func (p *Project) SavePlan(pl Plan) error {
-	return writeFile(p.PlanPath(), []byte(pl.Markdown()))
+	return WriteFile(p.PlanPath(), []byte(pl.Markdown()))
 }
 
 // MarkDone marks a task as done and leaves the rest of the file alone.
@@ -262,5 +271,5 @@ func (p *Project) MarkDone(id string) error {
 			out = append(out, "- status: done")
 		}
 	}
-	return writeFile(p.PlanPath(), []byte(strings.Join(out, "\n")))
+	return WriteFile(p.PlanPath(), []byte(strings.Join(out, "\n")))
 }

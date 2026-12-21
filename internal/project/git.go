@@ -21,7 +21,9 @@ func gitIn(ctx context.Context, dir, stdin string, args ...string) (string, erro
 }
 
 func gitEnv(ctx context.Context, dir, stdin string, env []string, args ...string) (string, error) {
-	base := []string{"-c", "commit.gpgsign=false", "-c", "core.quotepath=false"}
+	base := []string{"-c", "commit.gpgsign=false", "-c", "core.quotepath=false",
+		// the output is read by the app, so the user's own look of it must not apply
+		"-c", "color.ui=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"}
 	if f := ignorePath(); fileExists(f) {
 		base = append(base, "-c", "core.excludesFile="+f)
 	}
@@ -67,7 +69,7 @@ func writeIgnores() error {
 	if err := os.MkdirAll(filepath.Dir(ignorePath()), 0o700); err != nil {
 		return err
 	}
-	return writeFile(ignorePath(), append([]byte(junk), own...))
+	return WriteFile(ignorePath(), append([]byte(junk), own...))
 }
 
 func gitTrim(ctx context.Context, dir string, args ...string) (string, error) {
@@ -173,7 +175,7 @@ type Worktree struct {
 	p    *Project
 	Dir  string
 	Base string
-	tip  string // our last commit
+	tip  string // our last commit, the base when there is none
 }
 
 // NewWorktree copies the last commit. An old copy with the same name is dropped.
@@ -185,7 +187,7 @@ func (p *Project) NewWorktree(ctx context.Context, name string) (*Worktree, erro
 	if err != nil {
 		return nil, err
 	}
-	w := &Worktree{p: p, Dir: filepath.Join(p.CacheDir(), "wt", name), Base: head}
+	w := &Worktree{p: p, Dir: filepath.Join(p.CacheDir(), "wt", name), Base: head, tip: head}
 	w.Remove()
 	if err := os.MkdirAll(filepath.Dir(w.Dir), 0o700); err != nil {
 		return nil, err
@@ -217,6 +219,7 @@ func (w *Worktree) Commit(ctx context.Context, msg string) (bool, error) {
 		return false, err
 	}
 	if _, err := Git(ctx, w.Dir, "diff", "--cached", "--quiet"); err == nil {
+		w.tip = w.Base // earlier work was taken back, a reset must not return it
 		return false, nil
 	}
 	if _, err := Git(ctx, w.Dir, "commit", "--no-verify", "-m", msg); err != nil {
@@ -235,11 +238,7 @@ func (w *Worktree) Tree(ctx context.Context) string {
 
 // Reset returns the copy to the last commit, for example after a review.
 func (w *Worktree) Reset(ctx context.Context) error {
-	to := w.tip
-	if to == "" {
-		to = w.Base
-	}
-	if _, err := Git(ctx, w.Dir, "reset", "--hard", to); err != nil {
+	if _, err := Git(ctx, w.Dir, "reset", "--hard", w.tip); err != nil {
 		return err
 	}
 	_, err := Git(ctx, w.Dir, "clean", "-fd")
@@ -338,14 +337,11 @@ func (w *Worktree) Update(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	_, merr := Git(ctx, w.Dir, "merge", "--no-verify", "--no-edit", head)
-	s, err := Git(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
+	s, err := Git(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U", "-z")
 	if err != nil {
 		return nil, err
 	}
-	conflicts := strings.Fields(strings.ReplaceAll(s, " ", "\x00"))
-	for i := range conflicts {
-		conflicts[i] = strings.ReplaceAll(conflicts[i], "\x00", " ")
-	}
+	conflicts := strings.FieldsFunc(s, func(r rune) bool { return r == 0 })
 	if merr != nil && len(conflicts) == 0 {
 		return nil, merr
 	}

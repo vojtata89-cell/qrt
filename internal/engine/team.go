@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -151,26 +150,17 @@ func (e *Engine) where(t turn) string {
 // emptyNote warns that the code may be elsewhere, so that nobody concludes
 // there is nothing to work on.
 func (e *Engine) emptyNote() string {
-	ents, _ := os.ReadDir(e.P.Dir)
-	for _, x := range ents {
-		if x.Name() != ".git" && x.Name() != ".qrt" {
-			return ""
-		}
+	if !isEmpty(e.P.Dir) {
+		return ""
 	}
 	s := " This project is still empty."
-	parent := filepath.Dir(e.P.Dir)
-	if home, _ := os.UserHomeDir(); parent == home {
-		return s
-	}
 	var others []string
-	ents, _ = os.ReadDir(parent)
-	for _, x := range ents {
-		if x.IsDir() && x.Name() != e.P.Name() && !strings.HasPrefix(x.Name(), ".") && len(others) < 30 {
-			others = append(others, x.Name())
-		}
+	for _, d := range e.siblings() {
+		others = append(others, filepath.Base(d))
 	}
+	others = others[:min(len(others), 30)]
 	if len(others) > 0 {
-		s += " Other projects of the user in " + parent + ": " + strings.Join(others, ", ") +
+		s += " Other projects of the user in " + filepath.Dir(e.P.Dir) + ": " + strings.Join(others, ", ") +
 			". When the user talks about one of them, its code is there: read it there and recommend /open with its name, because /plan and /execute work only in the open project."
 	}
 	return s

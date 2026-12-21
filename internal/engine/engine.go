@@ -152,35 +152,21 @@ func (e *Engine) config() project.Config {
 func (e *Engine) SetLimits(k agent.Kind, l agent.Limits) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	old := e.limits[k]
-	if l.FiveHour.Known {
-		old.FiveHour = l.FiveHour
-	}
-	if l.Week.Known {
-		old.Week = l.Week
-	}
-	e.limits[k] = old
+	e.limits[k] = e.limits[k].With(l)
 }
 
 // spent returns how used up the fuller of the two app limits is.
 func (e *Engine) spent(k agent.Kind) float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	l := e.limits[k]
-	return max(current(l.FiveHour), current(l.Week))
-}
-
-func current(w agent.Window) float64 {
-	if !w.Known || (!w.Reset.IsZero() && time.Now().After(w.Reset)) {
-		return 0
-	}
-	return w.Used
+	return e.limits[k].Used()
 }
 
 // limitText describes the remaining limits for whoever writes the plan.
 func (e *Engine) limitText() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	now := time.Now()
 	var out []string
 	for _, k := range []agent.Kind{agent.Claude, agent.Gemini} {
 		who := "opus and sonnet"
@@ -193,7 +179,7 @@ func (e *Engine) limitText() string {
 			continue
 		}
 		out = append(out, fmt.Sprintf("%s: %.0f%% of the 5-hour and %.0f%% of the weekly limit left", who,
-			100*(1-current(l.FiveHour)), 100*(1-current(l.Week))))
+			100*(1-l.FiveHour.At(now)), 100*(1-l.Week.At(now))))
 	}
 	return strings.Join(out, "; ")
 }
@@ -258,9 +244,7 @@ func (e *Engine) start(f func(context.Context) error) error {
 		e.emit(PhaseMsg{})
 		e.emit(JobDoneMsg{Err: err})
 		close(done)
-		if err != context.Canceled {
-			e.deliver()
-		}
+		e.deliver() // /stop emptied the queue, what is in it now came later
 	}()
 	return nil
 }
@@ -313,8 +297,7 @@ const saveFrom = 0.75
 
 // room is how many agents of an app may work now. Call it with the lock held.
 func (e *Engine) room(k agent.Kind) int {
-	l := e.limits[k]
-	if e.cfg.Auto() && max(current(l.FiveHour), current(l.Week)) >= saveFrom {
+	if e.cfg.Auto() && e.limits[k].Used() >= saveFrom {
 		return 1
 	}
 	return e.cfg.Limit(k)
@@ -466,6 +449,36 @@ type turn struct {
 	structured bool
 }
 
+// request is what the app of the model gets.
+func (e *Engine) request(t turn) agent.Request {
+	cfg := e.config()
+	req := agent.Request{Dir: t.dir, Prompt: t.prompt, Session: t.session, Edit: t.edit, Ask: t.confirm,
+		Web: t.web, Model: cfg.Team[t.who], Temp: e.P.TempDir()}
+	if t.session == "" && t.brief != "" && !strings.HasPrefix(t.prompt, t.brief) {
+		req.Prompt = t.brief + "\n\nThe current folder already has a colleague's unfinished work, continue from it.\n\n" + t.prompt
+	}
+	if t.who.Kind() == agent.Claude {
+		req.Effort = cfg.Efforts[t.who]
+	}
+	if r, ok := e.P.Role(t.role); ok {
+		if m := r.Meta["model"]; m != "" {
+			// a role's model applies only to the app it belongs to
+			if k, ok := r.Agent(); ok && k.Kind() == t.who.Kind() {
+				req.Model = m
+			}
+		}
+		req.Prompt = "Your role: " + r.Name + "\n" + r.Body + "\n\n" + req.Prompt
+	}
+	if !t.chat && t.session == "" {
+		req.Prompt += e.where(t)
+	}
+	e.mu.Lock()
+	req.Prompt += languageRule(e.speech)
+	e.mu.Unlock()
+	return req
+}
+
+// runOnce is one run of one model, from getting a free column to its answer.
 func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	kind := t.who.Kind()
 	i, err := e.acquire(ctx, t.who)
@@ -482,30 +495,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	e.live = append(e.live, me)
 	e.mu.Unlock()
 	lane := fmt.Sprintf("%s-%d", t.who, i+1)
-	cfg := e.config()
-	req := agent.Request{Dir: t.dir, Prompt: t.prompt, Session: t.session, Edit: t.edit, Ask: t.confirm,
-		Web: t.web, Model: cfg.Team[t.who], Temp: e.P.TempDir()}
-	if t.session == "" && t.brief != "" && !strings.HasPrefix(t.prompt, t.brief) {
-		req.Prompt = t.brief + "\n\nThe current folder already has a colleague's unfinished work, continue from it.\n\n" + t.prompt
-	}
-	if kind == agent.Claude {
-		req.Effort = cfg.Efforts[t.who]
-	}
-	if r, ok := e.P.Role(t.role); ok {
-		if m := r.Meta["model"]; m != "" {
-			// a role's model applies only to the app it belongs to
-			if k, ok := r.Agent(); ok && k.Kind() == kind {
-				req.Model = m
-			}
-		}
-		req.Prompt = "Your role: " + r.Name + "\n" + r.Body + "\n\n" + req.Prompt
-	}
-	if !t.chat && t.session == "" {
-		req.Prompt += e.where(t)
-	}
-	e.mu.Lock()
-	req.Prompt += languageRule(e.speech)
-	e.mu.Unlock()
+	req := e.request(t)
 	shown := req.Model
 	if req.Effort != "" {
 		shown += " · " + req.Effort
@@ -613,27 +603,33 @@ const (
 	optNo     = "Deny"
 )
 
+// granted says whether the settings allow a request without asking.
+func granted(cfg project.Config, p agent.PermRequest) bool {
+	switch {
+	case cfg.Permissions == project.PermAll:
+		return true
+	case p.Kind == agent.PermRead:
+		return cfg.Permissions == project.PermEdit
+	case p.Kind == agent.PermCommand:
+		return cfg.Allowed(p.Detail) || (cfg.Permissions == project.PermEdit && onlyLooks(p.Detail))
+	}
+	return false
+}
+
 // permit decides one agent request by the current permissions.
 func (e *Engine) permit(ctx context.Context, t turn, p agent.PermRequest, wait func(int)) bool {
 	if p.Kind == agent.PermEdit && !t.edit {
 		return false
 	}
-	cfg := e.config()
-	switch {
-	case cfg.Permissions == project.PermAll:
-		return true
-	case p.Kind == agent.PermRead && cfg.Permissions == project.PermEdit:
-		return true
-	case p.Kind == agent.PermCommand && cfg.Permissions == project.PermEdit && onlyLooks(p.Detail):
-		return true
-	case p.Kind == agent.PermCommand && cfg.Allowed(p.Detail):
+	if granted(e.config(), p) {
 		return true
 	}
-	// the user may have just answered the same question for another agent
 	e.permMu.Lock()
 	defer e.permMu.Unlock()
-	if p.Kind == agent.PermCommand && e.config().Allowed(p.Detail) {
-		return true
+	// while this waited, the user may have answered the same for another agent
+	cfg := e.config()
+	if ctx.Err() != nil || granted(cfg, p) {
+		return ctx.Err() == nil
 	}
 	opts := []Option{{optYes, "just this once"}}
 	var similar []string
@@ -658,7 +654,7 @@ func (e *Engine) permit(ctx context.Context, t turn, p agent.PermRequest, wait f
 	var rules []string
 	switch a {
 	case optAlways:
-		rules = []string{strings.TrimSpace(p.Detail)}
+		rules = []string{project.Exactly(p.Detail)}
 	case optLike:
 		rules = similar
 	}

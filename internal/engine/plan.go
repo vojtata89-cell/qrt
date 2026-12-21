@@ -155,7 +155,7 @@ func (e *Engine) planningPath() string { return e.P.StatePath("planning.json") }
 func (p *planner) save() {
 	b, err := json.Marshal(savedPlanning{p.idea, p.transcript.String(), p.last, p.round, p.ready})
 	if err == nil {
-		err = os.WriteFile(p.e.planningPath(), b, 0o600)
+		err = project.WriteFile(p.e.planningPath(), b)
 	}
 	if err != nil {
 		p.e.bad("qrt", "the answers could not be stored: %v", err)

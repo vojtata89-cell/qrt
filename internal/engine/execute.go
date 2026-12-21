@@ -288,7 +288,7 @@ func (e *Engine) unfinished(plan, task, branch string) string {
 		delete(m, key)
 	}
 	if b, err := json.Marshal(m); err == nil {
-		os.WriteFile(path, b, 0o600)
+		project.WriteFile(path, b)
 	}
 	return branch
 }

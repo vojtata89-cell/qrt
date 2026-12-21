@@ -165,7 +165,7 @@ func SaveDefault(p Permissions) error {
 	if err := os.MkdirAll(filepath.Dir(defaultsPath()), 0o700); err != nil {
 		return err
 	}
-	return writeFile(defaultsPath(), b)
+	return WriteFile(defaultsPath(), b)
 }
 
 func (p *Project) Save() error {
@@ -176,10 +176,11 @@ func (p *Project) Save() error {
 	if err := os.MkdirAll(filepath.Dir(p.configPath()), 0o700); err != nil {
 		return err
 	}
-	return writeFile(p.configPath(), b)
+	return WriteFile(p.configPath(), b)
 }
 
-func writeFile(path string, b []byte) error {
+// WriteFile replaces a file at once, so that a crash never leaves half of it.
+func WriteFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
@@ -390,10 +391,8 @@ func (p *Project) ActiveRoles(only []string) []Doc {
 	}
 	var out []Doc
 	for _, r := range p.Roles() {
-		for _, n := range only {
-			if n == r.Name {
-				out = append(out, r)
-			}
+		if slices.Contains(only, r.Name) {
+			out = append(out, r)
 		}
 	}
 	return out

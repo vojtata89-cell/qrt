@@ -69,8 +69,12 @@ func (e *Engine) deliver() {
 			e.mu.Unlock()
 			for _, w := range l.to {
 				left := maxMessages
-				if _, err := e.converse(ctx, talker{who: w}, l.role, l.text, &left); err != nil {
+				_, err := e.converse(ctx, talker{who: w}, l.role, l.text, &left)
+				if err != nil && (ctx.Err() != nil || len(l.to) == 1) {
 					return err
+				}
+				if err != nil { // the others can still answer
+					e.bad(w.Label(), "could not answer: %s", firstLine(err.Error()))
 				}
 			}
 		}

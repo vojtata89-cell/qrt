@@ -2,6 +2,7 @@ package project
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -14,7 +15,11 @@ var (
 // segments splits a compound command into parts. It returns nil when anything
 // in it cannot be judged safely, such as variables or writing to a file.
 func segments(cmd string) []string {
-	cmd = harmlessRedirect.ReplaceAllString(strings.TrimSpace(cmd), " $2")
+	// first of all, because removing redirects could join two lines into one
+	if cmd = strings.TrimSpace(cmd); strings.ContainsAny(cmd, "\n\r") {
+		return nil
+	}
+	cmd = harmlessRedirect.ReplaceAllString(cmd, " $2")
 	var out []string
 	for _, s := range separators.Split(cmd, -1) {
 		s = strings.Join(strings.Fields(strings.NewReplacer(`"`, "", "'", "").Replace(s)), " ")
@@ -22,9 +27,6 @@ func segments(cmd string) []string {
 			return nil
 		}
 		out = append(out, s)
-	}
-	if strings.ContainsAny(cmd, "\n\r") {
-		return nil
 	}
 	return out
 }
@@ -62,9 +64,24 @@ func readOnly(s string) bool {
 	return false
 }
 
+// exact marks a rule that allows one command and nothing longer. Without the
+// mark a rule is a prefix.
+const exact = "= "
+
+// Exactly makes the rule for just this command.
+func Exactly(cmd string) string { return exact + strings.TrimSpace(cmd) }
+
+// ShowRule writes a rule for the user.
+func ShowRule(rule string) string {
+	if cmd, ok := strings.CutPrefix(rule, exact); ok {
+		return cmd + " (only exactly this)"
+	}
+	return rule + " …"
+}
+
 func (c Config) prefixAllowed(s string) bool {
 	for _, a := range c.Allow {
-		if s == a || strings.HasPrefix(s, a+" ") {
+		if s == a || s == strings.TrimPrefix(a, exact) || strings.HasPrefix(s, a+" ") {
 			return true
 		}
 	}
@@ -74,10 +91,8 @@ func (c Config) prefixAllowed(s string) bool {
 // Allowed says whether a command passes without asking. In a compound command
 // every part must be allowed or harmless.
 func (c Config) Allowed(cmd string) bool {
-	for _, a := range c.Allow {
-		if strings.TrimSpace(cmd) == a {
-			return true
-		}
+	if cmd = strings.TrimSpace(cmd); slices.Contains(c.Allow, cmd) || slices.Contains(c.Allow, Exactly(cmd)) {
+		return true
 	}
 	segs := segments(cmd)
 	for _, s := range segs {

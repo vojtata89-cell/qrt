@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"qrt/internal/project"
 )
 
 // Image is a picture a model sent to the user, such as a design proposal.
@@ -240,7 +242,7 @@ func (e *Engine) keepImage(t turn, file, caption string) (Image, error) {
 	if err != nil {
 		return Image{}, err
 	}
-	return im, os.WriteFile(filepath.Join(e.imageDir(), "images.json"), j, 0o600)
+	return im, project.WriteFile(filepath.Join(e.imageDir(), "images.json"), j)
 }
 
 // Gallery returns a page with all pictures side by side, the newest first, or

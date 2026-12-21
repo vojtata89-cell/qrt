@@ -362,6 +362,10 @@ func TestPermissions(t *testing.T) {
 	if !check(true, cmd) || !check(true, cmd) || asked != 1 {
 		t.Fatal("always allow does not hold", asked)
 	}
+	if check(true, agent.PermRequest{Kind: agent.PermCommand, Detail: "npm test -- --other"}); asked != 2 {
+		t.Fatal("one exact command allowed a longer one", asked)
+	}
+	asked = 1
 	if check(false, agent.PermRequest{Kind: agent.PermEdit}) || asked != 1 {
 		t.Fatal("a review could write")
 	}
@@ -1095,5 +1099,43 @@ func TestRolesInSmallerTeams(t *testing.T) {
 				t.Errorf("without %v %s is told %q", c.off, c.who, x)
 			}
 		}
+	}
+}
+
+// A message written while the work is being stopped still arrives.
+func TestMessageDuringStop(t *testing.T) {
+	r := setup(t)
+	began, got := make(chan bool, 1), make(chan string, 1)
+	r.c.f = func(ctx context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if strings.Contains(q.Prompt, "second") {
+			got <- q.Prompt
+			return "ok", nil
+		}
+		began <- true
+		<-ctx.Done()
+		r.e.Chat([]agent.Worker{agent.Sonnet}, "", "second")
+		return "", ctx.Err()
+	}
+	r.e.Chat([]agent.Worker{agent.Sonnet}, "", "first")
+	<-began
+	r.e.Stop()
+	r.wait() // the stopped job
+	select {
+	case <-got:
+		r.wait() // the job with the message
+	case <-time.After(5 * time.Second):
+		t.Fatal("the message got lost")
+	}
+}
+
+// When one model fails, the others still answer a question for all.
+func TestAllAnswerWithoutTheFailed(t *testing.T) {
+	r := setup(t)
+	r.c.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) { return "", errors.New("broken") }
+	answered := 0
+	r.g.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) { answered++; return "hi", nil }
+	r.e.Chat([]agent.Worker{agent.Opus, agent.Neon, agent.Helium}, "", "hello everyone")
+	if err := r.wait(); err != nil || answered != 2 {
+		t.Error(err, answered, r.logs)
 	}
 }

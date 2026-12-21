@@ -78,10 +78,7 @@ func window(w agent.Window, now time.Time) string {
 	if !w.Known {
 		return dim.Render(fit("checking", 13))
 	}
-	used := w.Used
-	if !w.Reset.IsZero() && now.After(w.Reset) {
-		used = 0
-	}
+	used := w.At(now)
 	return bar(used, 8) + fg.Render(fmt.Sprintf("%3.0f %%", used*100))
 }
 

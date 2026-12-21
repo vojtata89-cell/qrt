@@ -633,7 +633,10 @@ func (a *App) permissions() {
 	names := map[project.Permissions]string{project.PermAsk: "Ask about everything", project.PermEdit: "Edit the project freely", project.PermAll: "Allow everything"}
 	body := "Now: " + names[c.Permissions]
 	if len(c.Allow) > 0 {
-		body += "\nCommands that run without asking:\n- " + strings.Join(c.Allow, "\n- ")
+		body += "\nCommands that run without asking:"
+		for _, r := range c.Allow {
+			body += "\n- " + project.ShowRule(r)
+		}
 	}
 	a.pick("What agents may do without asking", body, []engine.Question{{Options: []engine.Option{
 		{Label: names[project.PermAsk], Desc: "you approve commands, searches and changes"},
