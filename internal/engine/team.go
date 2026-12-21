@@ -62,7 +62,11 @@ func (e *Engine) available(w agent.Worker) agent.Worker {
 
 // reviewer returns who checks the member's work: another model if there is one.
 func (e *Engine) reviewer(w agent.Worker) agent.Worker {
-	r := e.pick(w, w.Reviewer(), agent.Neon, agent.Sonnet, agent.Helium, agent.Opus)
+	order := []agent.Worker{w.Reviewer(), agent.Neon, agent.Sonnet, agent.Helium, agent.Opus}
+	if w == agent.Sonnet { // a weaker model checks it only when nobody else is left
+		order = []agent.Worker{agent.Neon, agent.Opus, agent.Helium}
+	}
+	r := e.pick(w, order...)
 	if r == "" {
 		return w
 	}

@@ -950,6 +950,18 @@ func TestTeamRoles(t *testing.T) {
 	}
 }
 
+// Without Neon the work of Sonnet goes to Opus, not to the weaker Helium.
+func TestReviewersWithoutNeon(t *testing.T) {
+	r := setup(t)
+	r.p.Config.Off = []agent.Worker{agent.Neon}
+	r.e.Reload()
+	for w, want := range map[agent.Worker]agent.Worker{agent.Sonnet: agent.Opus, agent.Helium: agent.Sonnet, agent.Opus: agent.Sonnet} {
+		if got := r.e.reviewer(w); got != want {
+			t.Errorf("%s is checked by %s", w, got)
+		}
+	}
+}
+
 // The lead decides from Neon's check and does not read the code itself.
 func TestLeadLeavesReadingToNeon(t *testing.T) {
 	r := setup(t)
