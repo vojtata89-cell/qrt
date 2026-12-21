@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"qrt/internal/agent"
@@ -38,6 +40,9 @@ func (e *Engine) execute(ctx context.Context) error {
 		e.speech = sample(pl.Title + ". " + pl.Summary)
 	}
 	e.mu.Unlock()
+	if ok, err := e.rightPlace(ctx, pl); err != nil || !ok {
+		return err
+	}
 	if ok, err := e.cleanTree(ctx); err != nil || !ok {
 		return err
 	}
@@ -109,6 +114,7 @@ func (e *Engine) execute(ctx context.Context) error {
 				go func() { results <- result{t.ID, e.task(ctx, pl, t, branch)} }()
 			}
 		}
+		e.emit(QueueMsg{e.queued(pl, status, running)})
 		if len(running) == 0 {
 			break
 		}
@@ -151,6 +157,47 @@ func (e *Engine) execute(ctx context.Context) error {
 	return e.execute(ctx)
 }
 
+// QueueMsg says what each model will do next and why it does not do it yet.
+type QueueMsg struct{ Next map[agent.Worker]string }
+
+func (e *Engine) queued(pl project.Plan, status map[string]string, running map[string]project.Task) map[agent.Worker]string {
+	out := map[agent.Worker]string{}
+	for _, t := range pl.Tasks {
+		w := e.available(t.Agent)
+		if status[t.ID] != "" || out[w] != "" {
+			continue
+		}
+		var wait []string
+		for _, d := range t.Deps {
+			if status[d] != "done" {
+				wait = append(wait, d)
+			}
+		}
+		why := "waits for a free place, " + e.busyOf(w.Kind(), running)
+		if len(wait) > 0 {
+			why = "waits for " + strings.Join(wait, " and ")
+		} else {
+			for id, r := range running {
+				if overlaps(t, map[string]project.Task{id: r}) {
+					why = "waits for " + id + ", it changes the same files"
+				}
+			}
+		}
+		out[w] = fmt.Sprintf("Next: %s %s, %s", t.ID, t.Title, why)
+	}
+	return out
+}
+
+func (e *Engine) busyOf(k agent.Kind, running map[string]project.Task) string {
+	var out []string
+	for _, r := range running {
+		if r.Agent.Kind() == k {
+			out = append(out, r.Agent.Label())
+		}
+	}
+	return strings.Join(out, " and ") + " works now"
+}
+
 func overlaps(t project.Task, running map[string]project.Task) bool {
 	for _, r := range running {
 		for _, a := range t.Files {
@@ -179,8 +226,9 @@ func (e *Engine) cleanTree(ctx context.Context) (bool, error) {
 }
 
 type review struct {
-	OK     *bool    `json:"ok"`
-	Issues []string `json:"issues"`
+	OK      *bool    `json:"ok"`
+	Issues  []string `json:"issues"`
+	Blocked string   `json:"blocked"` // why nobody can do the task here
 }
 
 const (
@@ -189,6 +237,7 @@ const (
 	optSkip   = "Skip the task"
 	optAccept = "Accept anyway"
 	optMore   = "Keep fixing"
+	optDone   = "It is already done"
 )
 
 // attempt repeats a step until it works or the user decides otherwise.
@@ -221,12 +270,47 @@ func (e *Engine) attempt(ctx context.Context, t *turn) (agent.Result, error) {
 	}
 }
 
+// unfinished finds the branch with work on a task that did not get done. With
+// a branch it stores a new one, with "-" it forgets the old one. Task names
+// repeat in every plan, so the name of the plan belongs to it.
+func (e *Engine) unfinished(plan, task, branch string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	path := e.P.StatePath("unfinished.json")
+	m := map[string]string{}
+	if b, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(b, &m)
+	}
+	key := plan + " / " + task
+	if branch == "" {
+		return m[key]
+	}
+	if m[key] = branch; branch == "-" {
+		delete(m, key)
+	}
+	if b, err := json.Marshal(m); err == nil {
+		os.WriteFile(path, b, 0o600)
+	}
+	return branch
+}
+
 func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, branch string) (err error) {
 	w, err := e.P.NewWorktree(ctx, "task-"+t.ID)
 	if err != nil {
 		return err
 	}
-	committed := false
+	committed, landed := false, false
+	from := e.unfinished(pl.Title, t.ID, "") // work from last time
+	if from != "" && !w.Take(ctx, from) {
+		e.log("qrt", "", "%s starts from the beginning, the work in branch %s does not fit the project any more", t.ID, from)
+		from = ""
+	}
+	defer func() {
+		if landed && from != "" {
+			e.P.DropBranch(from)
+			e.unfinished(pl.Title, t.ID, "-")
+		}
+	}()
 	defer func() {
 		if err != nil && !committed {
 			// unfinished work is stored too, also after /stop
@@ -234,7 +318,11 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		}
 		if err != nil && committed {
 			if b, kerr := w.Keep(t.ID); kerr == nil {
-				e.log("qrt", "", "unfinished %s is kept in branch %s", t.ID, b)
+				e.unfinished(pl.Title, t.ID, b)
+				if from != "" { // the new branch has all of it
+					e.P.DropBranch(from)
+				}
+				e.log("qrt", "", "unfinished %s is kept in branch %s, /execute continues from it", t.ID, b)
 			}
 		}
 		w.Remove()
@@ -245,9 +333,15 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	}
 	msg := t.ID + ": " + t.Title
 	work := turn{who: t.Agent, web: true, brief: brief, id: t.ID, with: e.crew(t), role: t.Role, task: t.ID + " " + t.Title, dir: w.Dir, edit: true,
-		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + simpleCommands + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
-	e.log("qrt", t.Agent.Label(), "%s", msg)
-	rounds := 0
+		prompt: brief + "\n\nDo only this task, in the current folder. If there is a CLAUDE.md or AGENTS.md, follow it. Colleagues do the other tasks, do not change their files. Do not change the .qrt folder and do not commit, the app takes care of git. Clean up temporary files. Verify the result. " + blockedHow + " " + simpleCommands + " " + updates + " At the end write 1 to 3 sentences: what is done and what is not."}
+	if from != "" {
+		work.prompt += startedNote
+		msg := msg + " (continues from the unfinished work)"
+		e.log("qrt", t.Agent.Label(), "%s", msg)
+	} else {
+		e.log("qrt", t.Agent.Label(), "%s", msg)
+	}
+	rounds, before := 0, ""
 	for {
 		res, err := e.attempt(ctx, &work)
 		if err != nil {
@@ -256,6 +350,8 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		if res, err = e.consult(ctx, &work, res); err != nil {
 			return err
 		}
+		why, said := blocked(res.Text)
+		res.Text = said
 		e.say(work.who.Label(), "", t.ID+": "+res.Text)
 		work.session = res.Session
 		changed, err := w.Commit(ctx, msg)
@@ -263,20 +359,49 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 			return err
 		}
 		committed = changed
+		// Without any change there is nothing to review and nothing a stronger
+		// model could fix, so the user decides.
+		if why == "" && !changed && len(t.Files) > 0 {
+			why = work.who.Label() + " changed no files. " + res.Text
+		}
+		if why != "" {
+			if again, err := e.obstacle(ctx, &work, t, why); err != nil {
+				return err
+			} else if again {
+				continue
+			}
+			break
+		}
 		rounds++
 		e.setTask(t.ID, "in review", work.who)
 		rv, err := e.review(ctx, w, work.who, brief, res.Text, t)
 		if err != nil {
 			return err
 		}
+		if why = rv.Blocked; why == "" && !changed && len(rv.Issues) > 0 {
+			why = work.who.Label() + " changed no files and the review did not pass:\n- " + strings.Join(rv.Issues, "\n- ")
+		}
+		if why != "" {
+			if again, err := e.obstacle(ctx, &work, t, why); err != nil {
+				return err
+			} else if again {
+				continue
+			}
+			break
+		}
 		if len(rv.Issues) == 0 {
 			break
 		}
 		e.setTask(t.ID, "working", work.who)
-		if rounds%reviewRounds == 0 {
-			a, err := e.choose(ctx, string(e.reviewer(work.who)), fmt.Sprintf("%s did not pass review after %d rounds", t.ID, rounds),
-				"- "+agent.Clean(strings.Join(rv.Issues, "\n- ")),
-				Option{optMore, "3 more rounds"}, Option{optAccept, "the task counts as done"}, Option{optSkip, "and the tasks that depend on it"})
+		now := w.Tree(ctx)
+		stale := now == before && e.stronger(work.who) == work.who // the fix fixed nothing and nobody stronger is left
+		before = now
+		if rounds%reviewRounds == 0 || stale {
+			opts := []Option{{optMore, "3 more rounds at most"}, {optAccept, "the task counts as done"}, {optSkip, "and the tasks that depend on it"}}
+			if rounds >= maxReviews {
+				opts = opts[1:]
+			}
+			a, err := e.halt(ctx, e.reviewer(work.who), t.ID, fmt.Sprintf("%s did not pass %d reviews. What is still wrong:\n- %s", t.ID, rounds, strings.Join(rv.Issues, "\n- ")), opts...)
 			if err != nil {
 				return err
 			}
@@ -304,8 +429,28 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	if err := e.land(ctx, w, &work, msg, branch); err != nil {
 		return err
 	}
+	landed = true
 	e.log("qrt", "", "%s is done and in the project", t.ID)
 	return nil
+}
+
+// obstacle lets the user decide about a task that cannot be done. It returns
+// true when the same model should try again and false when the task counts as done.
+func (e *Engine) obstacle(ctx context.Context, work *turn, t project.Task, why string) (bool, error) {
+	a, err := e.halt(ctx, work.who, t.ID, why, Option{optRetry, "once you removed the obstacle"},
+		Option{optSkip, "and the tasks that depend on it"}, Option{optDone, "only when it really is, nothing was changed now"})
+	if err != nil {
+		return false, err
+	}
+	switch a {
+	case optRetry:
+		e.setTask(t.ID, "working", work.who)
+		work.prompt = "The user looked at the obstacle and wants you to try the task again. " + blockedHow
+		return true, nil
+	case optDone:
+		return false, nil
+	}
+	return false, errSkip
 }
 
 // approving tells the lead how to look at Neon's work: approve it, do not redo it.
@@ -325,7 +470,7 @@ func (e *Engine) crew(t project.Task) string {
 	if lead := e.config().Lead; lead != t.Agent {
 		s += lead.Label() + " leads and wrote the plan. "
 	}
-	s += "Colleagues may be working on other tasks of the plan in their own copies.\nWhen the task is unclear, or tests keep failing after your first fix, ask instead of guessing. The lead knows the plan best. " + mailHow
+	s += "Colleagues may be working on other tasks of the plan in their own copies.\nWhen the task is unclear, or tests keep failing after your first fix, ask instead of guessing. Write to colleagues only when you need an answer to go on, never to announce something: every message is paid for. The lead knows the plan best. " + mailHow
 	return s
 }
 
@@ -341,17 +486,22 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 		diff = "(no file changes)"
 	}
 	k := e.reviewer(by)
+	if k == e.config().Lead && by == agent.Neon {
+		// the lead approves from the summary and Neon's report and opens
+		// only what looks risky, a whole diff would spend the Claude limit
+		diff = w.Stat(ctx) + "\nThis is only the summary. Open just the few places that look risky with git diff " + w.Base + " HEAD -- <file>."
+	}
 	e.log(by.Label(), k.Label(), "please review %s", t.ID)
 	r, _, err := runJSON(ctx, e, turn{who: k, id: t.ID, task: "Review of " + t.ID + " by " + by.Label(), dir: w.Dir, to: by.Label(),
 		with: by.Label() + " did this task and gets your comments." + approving(k, by),
 		prompt: "Review your colleague's work. Do not change files, you may run tests and checks. Stay with the changes below and the code they touch, do not read the rest of the project. " + simpleCommands + " " + updates + "\n\n" + brief +
 			"\n\nYour colleague reports:\n" + report + "\n\nChanges:\n" + diff +
-			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. End with a single JSON object: {\"ok\":true,\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
+			"\n\nReport only real problems: bugs, unmet requirements, broken things. Not taste and not things outside the task. When nobody can do the task here at all, for example the code is not in this folder, put the reason into blocked and leave issues empty, otherwise leave blocked empty. End with a single JSON object: {\"ok\":true,\"blocked\":\"\",\"issues\":[\"file:line, what is wrong and how to fix it\"]}"},
 		func(r review) error {
 			if r.OK == nil {
 				return errors.New("missing ok")
 			}
-			if !*r.OK && len(r.Issues) == 0 {
+			if !*r.OK && len(r.Issues) == 0 && r.Blocked == "" {
 				return errors.New("ok is false but issues is empty")
 			}
 			return nil
@@ -374,6 +524,9 @@ func (e *Engine) review(ctx context.Context, w *project.Worktree, by agent.Worke
 			return review{}, nil
 		}
 		return review{}, errSkip
+	}
+	if r.Blocked != "" {
+		return r, nil // the user is asked
 	}
 	if len(r.Issues) == 0 {
 		e.log(k.Label(), by.Label(), "%s looks good", t.ID)

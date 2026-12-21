@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"qrt/internal/agent"
 )
@@ -121,8 +122,38 @@ func (p *Project) CacheDir() string {
 	return filepath.Join(d, "qrt", p.key())
 }
 
+// TempDir is for temporary files of the agents. Opening the project cleans it.
+func (p *Project) TempDir() string { return filepath.Join(p.CacheDir(), "tmp") }
+
+func (p *Project) cleanTemp() error {
+	ents, _ := os.ReadDir(p.TempDir())
+	for _, x := range ents {
+		if i, err := x.Info(); err == nil && time.Since(i.ModTime()) > 24*time.Hour {
+			os.RemoveAll(filepath.Join(p.TempDir(), x.Name()))
+		}
+	}
+	return os.MkdirAll(p.TempDir(), 0o700)
+}
+
 func (p *Project) DataDir() string  { return filepath.Join(p.Dir, ".qrt") }
 func (p *Project) PlanPath() string { return filepath.Join(p.DataDir(), "plan.md") }
+
+func defaultsPath() string {
+	d, _ := os.UserConfigDir()
+	return filepath.Join(d, "qrt", "defaults.json")
+}
+
+// SaveDefault makes the permissions the user chose apply to new projects too.
+func SaveDefault(p Permissions) error {
+	b, err := json.Marshal(map[string]Permissions{"permissions": p})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(defaultsPath()), 0o700); err != nil {
+		return err
+	}
+	return writeFile(defaultsPath(), b)
+}
 
 func (p *Project) Save() error {
 	b, err := json.MarshalIndent(p.Config, "", "  ")
@@ -198,6 +229,8 @@ func Open(dir string) (*Project, error) {
 		if err := json.Unmarshal(b, &p.Config); err != nil {
 			return nil, fmt.Errorf("cannot read settings %s: %w", p.configPath(), err)
 		}
+	} else if b, err := os.ReadFile(defaultsPath()); err == nil {
+		json.Unmarshal(b, &p.Config) // a project opened for the first time
 	}
 	p.fix()
 	if err := writeIgnores(); err != nil {
@@ -225,6 +258,9 @@ func Open(dir string) (*Project, error) {
 	if syscall.Flock(int(p.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		p.lock.Close()
 		return nil, errors.New("the project is already open in another qrt window")
+	}
+	if err := p.cleanTemp(); err != nil {
+		return nil, err
 	}
 	return p, nil
 }

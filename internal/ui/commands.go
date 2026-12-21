@@ -21,7 +21,7 @@ import (
 type command struct{ name, usage, help string }
 
 var commands = []command{
-	{"/plan", "/plan idea", "the agents ask questions and write a plan"},
+	{"/plan", "/plan idea", "the agents ask questions and write a plan, without an idea it continues an interrupted one"},
 	{"/execute", "/execute", "carries out the plan"},
 	{"/status", "/status", "tasks of the plan and spent tokens"},
 	{"/pause", "/pause", "finishes running steps and waits"},
@@ -80,6 +80,10 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 			return nil, false
 		}
 		to := []agent.Worker{a.lanes[a.focus].Who}
+		text, urgent := strings.CutPrefix(text, "!")
+		if text = strings.TrimSpace(text); text == "" {
+			return nil, false
+		}
 		if strings.HasPrefix(text, "@") {
 			name, rest, _ := strings.Cut(text[1:], " ")
 			name, rest = strings.TrimSuffix(name, ":"), strings.TrimSpace(rest)
@@ -91,6 +95,12 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 				to, text = []agent.Worker{x}, rest
 			} else if name == "all" && rest != "" {
 				to, text = a.p.Config.Members(), rest
+			}
+		}
+		if urgent {
+			if w, ok := a.e.Interrupt(to[0], text); ok {
+				a.say("delivered to " + w.Label() + " right away")
+				return nil, true
 			}
 		}
 		return nil, a.try(a.e.Chat(to, "", text))
@@ -131,10 +141,6 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 	}
 	switch name {
 	case "/plan":
-		if rest == "" {
-			a.fail(errors.New("write your idea after /plan"))
-			return nil, false
-		}
 		return nil, a.try(a.e.Plan(rest))
 	case "/execute":
 		return nil, a.try(a.e.Execute())
@@ -284,7 +290,7 @@ func commandList(cs []command) string {
 	for _, c := range cs {
 		fmt.Fprintf(&b, "%s%s\n", fit(c.usage, 34), c.help)
 	}
-	b.WriteString("\nKeys:\n" + keys + "\nText without a slash goes to the model whose column is selected. Start with @opus, @sonnet, @neon or @helium to reach a specific one, or with @all to ask everyone. The models also write to each other, just ask them to. You can write while they work, the message waits for the next step.")
+	b.WriteString("\nKeys:\n" + keys + "\nText without a slash goes to the model whose column is selected. Start with @opus, @sonnet, @neon or @helium to reach a specific one, or with @all to ask everyone. The models also write to each other, just ask them to. You can write while they work, the message waits for the next step. Start it with ! to interrupt the model that works now and hand it over right away, for example ! do not push yet.")
 	return b.String()
 }
 
@@ -585,7 +591,12 @@ func (a *App) permissions() {
 				a.p.Config.Allow = nil
 			}
 			a.save()
-			a.note("permissions: %s", strings.ToLower(l))
+			if l == "Forget allowed commands" {
+				a.note("the list of allowed commands is empty")
+				return nil
+			}
+			a.fail(project.SaveDefault(a.p.Config.Permissions))
+			a.note("permissions: %s, also for projects you open for the first time", strings.ToLower(l))
 			return nil
 		})
 }

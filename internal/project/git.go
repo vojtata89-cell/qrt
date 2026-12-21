@@ -201,6 +201,12 @@ func (w *Worktree) Commit(ctx context.Context, msg string) (bool, error) {
 	return err == nil, err
 }
 
+// Tree names the content of the last commit, the same content has the same name.
+func (w *Worktree) Tree(ctx context.Context) string {
+	s, _ := gitTrim(ctx, w.Dir, "rev-parse", "HEAD^{tree}")
+	return s
+}
+
 // Reset returns the copy to the last commit, for example after a review.
 func (w *Worktree) Reset(ctx context.Context) error {
 	to := w.tip
@@ -221,6 +227,27 @@ func (w *Worktree) Diff(ctx context.Context) (string, error) {
 func (w *Worktree) Stat(ctx context.Context) string {
 	s, _ := gitTrim(ctx, w.Dir, "diff", "--no-ext-diff", "--shortstat", w.Base, "HEAD")
 	return s
+}
+
+// Take brings unfinished work from a branch into the copy, not committed. It
+// returns false when the work no longer fits the project.
+func (w *Worktree) Take(ctx context.Context, branch string) bool {
+	if _, err := Git(ctx, w.Dir, "rev-parse", "--verify", "refs/heads/"+branch); err != nil {
+		return false
+	}
+	if _, err := Git(ctx, w.Dir, "merge", "--squash", branch); err != nil {
+		w.Reset(ctx)
+		return false
+	}
+	_, err := Git(ctx, w.Dir, "diff", "--cached", "--quiet")
+	return err != nil // there is something to continue from
+}
+
+// DropBranch removes a branch with unfinished work that is no longer needed.
+func (p *Project) DropBranch(name string) {
+	if strings.HasPrefix(name, "qrt/") {
+		Git(context.Background(), p.Dir, "branch", "-D", name)
+	}
 }
 
 // Keep stores the work in a branch so a failure does not lose it.

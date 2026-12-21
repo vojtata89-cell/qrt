@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"qrt/internal/agent"
 )
@@ -255,5 +256,46 @@ func TestOldEffort(t *testing.T) {
 	defer q.Close()
 	if q.Config.Efforts[agent.Opus] != "high" || q.Config.Efforts[agent.Sonnet] != "high" {
 		t.Fatalf("%+v", q.Config)
+	}
+}
+
+// The chosen permissions apply to projects opened for the first time, never
+// to those that have their own.
+func TestDefaultPermissions(t *testing.T) {
+	p := env(t)
+	p.Config.Permissions = PermAsk
+	if err := p.Save(); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if err := SaveDefault(PermAll); err != nil {
+		t.Fatal(err)
+	}
+	old, err := Open(p.Dir)
+	if err != nil || old.Config.Permissions != PermAsk {
+		t.Fatal(err, old.Config.Permissions)
+	}
+	old.Close()
+	fresh, err := Create(p.Dir + "-new")
+	if err != nil || fresh.Config.Permissions != PermAll || fresh.Config.Team[agent.Opus] == "" {
+		t.Fatal(err, fresh.Config)
+	}
+	fresh.Close()
+}
+
+func TestTempIsCleaned(t *testing.T) {
+	p := env(t)
+	write(t, p.TempDir(), "old/shot.png", "x")
+	write(t, p.TempDir(), "new.txt", "x")
+	past := time.Now().Add(-48 * time.Hour)
+	os.Chtimes(filepath.Join(p.TempDir(), "old"), past, past)
+	p.Close()
+	q, err := Open(p.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if read(q.TempDir(), "old/shot.png") != "" || read(q.TempDir(), "new.txt") != "x" {
+		t.Error("old temporary files must go, new ones stay")
 	}
 }

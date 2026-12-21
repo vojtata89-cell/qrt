@@ -112,9 +112,12 @@ type lane struct {
 	engine.LaneMsg
 	items  []*item
 	tokens int
+	wrote  int
 	steps  int
 	began  time.Time
-	scroll int // how many lines the view is above the end
+	heard  time.Time // the last sign of life
+	next   string    // the next task and why it waits
+	scroll int       // how many lines the view is above the end
 }
 
 const maxItems = 400
@@ -132,7 +135,7 @@ func (l *lane) status(m engine.LaneMsg) {
 	was := l.active()
 	l.LaneMsg = m
 	if l.active() && !was {
-		l.tokens, l.steps, l.began = 0, 0, time.Now()
+		l.tokens, l.wrote, l.steps, l.began, l.heard = 0, 0, 0, time.Now(), time.Now()
 		t := m.Task
 		if t == "" {
 			t = "Chat"
@@ -160,6 +163,7 @@ func (l *lane) status(m engine.LaneMsg) {
 }
 
 func (l *lane) event(ev agent.Event) {
+	l.heard = time.Now()
 	switch ev.Type {
 	case agent.EvToolStart:
 		l.steps++
@@ -172,7 +176,7 @@ func (l *lane) event(ev agent.Event) {
 			}
 		}
 	case agent.EvTokens:
-		l.tokens = ev.Tokens
+		l.tokens, l.wrote = ev.Tokens, ev.Wrote
 	}
 }
 
@@ -188,6 +192,9 @@ func (l *lane) doing() string {
 		if !l.items[i].done {
 			return ""
 		}
+	}
+	if q := time.Since(l.heard); q > 3*time.Minute {
+		return warn.Render(fmt.Sprintf("● Quiet for %d minutes", int(q.Minutes())))
 	}
 	return blue.Render("● ") + fg.Render("Thinking")
 }
@@ -216,7 +223,7 @@ func (l *lane) view(w, h int, focused bool, now time.Time) []string {
 		info = l.Role + " · " + info
 	}
 	if l.tokens > 0 {
-		info = tokens(l.tokens) + " · " + info
+		info = fmt.Sprintf("read %s · wrote %s · %s", short(l.tokens-l.wrote), short(l.wrote), info)
 	}
 	out = append(out, fit(" "+dim.Render(info), w))
 
@@ -228,6 +235,11 @@ func (l *lane) view(w, h int, focused bool, now time.Time) []string {
 	var rev []string
 	if d := l.doing(); d != "" {
 		rev = append(rev, d)
+	} else if !l.active() && l.next != "" {
+		ls := few(l.next, w-2, 4)
+		for i := len(ls) - 1; i >= 0; i-- {
+			rev = append(rev, blue.Render(ls[i]))
+		}
 	}
 	for i := len(l.items) - 1; i >= 0 && len(rev) < body+l.scroll; i-- {
 		ls := l.items[i].render(w - 2)

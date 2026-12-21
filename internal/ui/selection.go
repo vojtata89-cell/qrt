@@ -259,6 +259,8 @@ alt+c                             copy a message: ↑↓ choose, enter copy
 ctrl+y                            copy the last message
 alt+o                             tasks of the plan and spent tokens
 alt+p                             pause and resume
+alt+enter, ctrl+j                 new line in the message
+! before a message                interrupts the working model right away
 ↑/↓                               earlier messages you wrote
 ctrl+←/→                          jump over words
 esc                               close or clear

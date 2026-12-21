@@ -15,6 +15,7 @@ type ClaudeCLI struct{ Bin string }
 type claudeUsage struct {
 	Input       int `json:"input_tokens"`
 	CacheCreate int `json:"cache_creation_input_tokens"`
+	CacheRead   int `json:"cache_read_input_tokens"`
 	Output      int `json:"output_tokens"`
 }
 
@@ -39,8 +40,9 @@ type claudeMsg struct {
 		} `json:"message"`
 		Usage claudeUsage `json:"usage"`
 		Delta struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
 		} `json:"delta"`
 	} `json:"event"`
 	RateLimit struct {
@@ -141,7 +143,7 @@ func (c ClaudeCLI) bin() string {
 }
 
 func (c ClaudeCLI) Run(ctx context.Context, r Request, ev OnEvent, perm OnPerm) (Result, error) {
-	p, err := start(ctx, r.Dir, c.bin(), claudeArgs(r)...)
+	p, err := start(ctx, r.Dir, r.Temp, c.bin(), claudeArgs(r)...)
 	if err != nil {
 		return Result{}, err
 	}
@@ -153,7 +155,7 @@ func (c ClaudeCLI) Run(ctx context.Context, r Request, ev OnEvent, perm OnPerm) 
 	for {
 		b, err := p.read()
 		if err != nil {
-			return Result{Session: st.session}, p.exitError(ctx, err)
+			return Result{Session: st.session, Tokens: st.tokens, Wrote: st.wrote, Context: st.context}, p.exitError(ctx, err)
 		}
 		if res, done, err := st.handle(ctx, b); done {
 			return res, err
@@ -167,6 +169,8 @@ type claudeState struct {
 	perm    OnPerm
 	session string
 	tokens  int
+	wrote   int
+	context int
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
 	// shell commands by tool call, needed to read their results
@@ -194,29 +198,39 @@ func (s *claudeState) handle(ctx context.Context, b []byte) (Result, bool, error
 	if json.Unmarshal(b, &m) != nil {
 		return Result{}, false, nil
 	}
-	if m.SessionID != "" {
+	if m.SessionID != "" && m.SessionID != s.session {
 		s.session = m.SessionID
+		s.ev(Event{Type: EvSession, Text: s.session})
 	}
 	main := m.Parent == nil
 	switch m.Type {
 	case "stream_event":
 		switch m.Event.Type {
 		case "message_start":
-			s.tokens += m.Event.Message.Usage.Input + m.Event.Message.Usage.CacheCreate
+			u := m.Event.Message.Usage
+			s.tokens += u.Input + u.CacheCreate
 			if main {
+				s.context = u.Input + u.CacheCreate + u.CacheRead
 				s.ev(Event{Type: EvText, Text: "\n"})
 			}
 		case "message_delta":
 			s.tokens += m.Event.Usage.Output
+			s.wrote += m.Event.Usage.Output
+			if main {
+				s.context += m.Event.Usage.Output
+			}
 		case "content_block_delta":
 			if main && m.Event.Delta.Type == "text_delta" {
 				s.ev(Event{Type: EvText, Text: Clean(m.Event.Delta.Text)})
+			}
+			if m.Event.Delta.Type == "thinking_delta" {
+				s.ev(Event{Type: EvThink, Text: m.Event.Delta.Thinking})
 			}
 			return Result{}, false, nil
 		default:
 			return Result{}, false, nil
 		}
-		s.ev(Event{Type: EvTokens, Tokens: s.tokens})
+		s.ev(Event{Type: EvTokens, Tokens: s.tokens, Wrote: s.wrote})
 	case "assistant", "user":
 		var blocks []claudeBlock
 		if json.Unmarshal(m.Message.Content, &blocks) != nil {
@@ -256,8 +270,8 @@ func (s *claudeState) handle(ctx context.Context, b []byte) (Result, bool, error
 	case "control_request":
 		s.control(ctx, m)
 	case "result":
-		res := Result{Text: Clean(m.Result), Session: s.session, Tokens: m.Usage.total()}
-		s.ev(Event{Type: EvTokens, Tokens: res.Tokens})
+		res := Result{Text: Clean(m.Result), Session: s.session, Tokens: m.Usage.total(), Wrote: m.Usage.Output, Context: s.context}
+		s.ev(Event{Type: EvTokens, Tokens: res.Tokens, Wrote: res.Wrote})
 		if m.IsError || m.Subtype != "success" {
 			msg := res.Text
 			if msg == "" && len(m.Errors) > 0 {
@@ -303,7 +317,7 @@ func (s *claudeState) control(ctx context.Context, m claudeMsg) {
 func (c ClaudeCLI) query(ctx context.Context, subtype string, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	p, err := start(ctx, "", c.bin(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+	p, err := start(ctx, "", "", c.bin(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--verbose", "--strict-mcp-config", "--setting-sources", "user", "--settings", `{"disableAllHooks":true}`)
 	if err != nil {
 		return err

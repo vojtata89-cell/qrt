@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -478,5 +479,104 @@ func TestNestedListIndent(t *testing.T) {
 	ls := e.render(80)
 	if len(ls) < 3 || !strings.HasPrefix(ansi.Strip(ls[2]), strings.Repeat(" ", feedText+4)+"word") {
 		t.Errorf("%q", ls)
+	}
+}
+
+// A longer message grows upwards, enter sends it and alt+enter adds a line.
+func TestMessageOnMoreLines(t *testing.T) {
+	a := app(t)
+	a.history = []string{"earlier"}
+	press(a, "first")
+	a.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt})
+	press(a, "second")
+	if a.input.Value() != "first\nsecond" {
+		t.Fatalf("%q", a.input.Value())
+	}
+	exact(t, a, "two lines")
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "› first") || !strings.Contains(s, "\n   second") {
+		t.Error(s)
+	}
+	press(a, "up", "x") // the first up moves inside the message
+	if a.input.Value() == "earlier" || !strings.Contains(a.input.Value(), "x") {
+		t.Errorf("up left the message: %q", a.input.Value())
+	}
+	press(a, "up", "up")
+	if a.input.Value() != "earlier" {
+		t.Errorf("up from the first line: %q", a.input.Value())
+	}
+	for _, w := range []int{60, 100, 220} {
+		for _, h := range []int{16, 24, 55} {
+			a.Update(tea.WindowSizeMsg{Width: w, Height: h})
+			a.input.SetValue(strings.Repeat("long text 漢字 ", 90) + "\n\nend")
+			exact(t, a, "a long message")
+			a.input.SetValue("")
+			exact(t, a, "an empty one")
+		}
+	}
+	a.Update(tea.PasteMsg{Content: "a\nb"})
+	if a.input.Value() != "a\nb" {
+		t.Errorf("pasted %q", a.input.Value())
+	}
+}
+
+func TestColumnTellsWhatIsNext(t *testing.T) {
+	a := app(t)
+	a.apply(engine.QueueMsg{Next: map[agent.Worker]string{agent.Neon: "Next: T3 Tutorial, waits for T1"}})
+	exact(t, a, "queue")
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "Next: T3 Tutorial") {
+		t.Error(s)
+	}
+	a.apply(engine.JobDoneMsg{})
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); strings.Contains(s, "Next: T3") {
+		t.Error("the queue stayed after the work ended")
+	}
+	a.apply(engine.LaneMsg{ID: "neon-1", Kind: agent.Gemini, Who: agent.Neon, Model: "m", Status: engine.Working})
+	a.apply(engine.AgentMsg{Lane: "neon-1", Who: agent.Neon, Event: agent.Event{Type: agent.EvTokens, Tokens: 203000, Wrote: 41000}})
+	a.zoom, a.focus = true, 1
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "read 162k · wrote 41k") {
+		t.Error(s)
+	}
+	a.lane("neon-1").heard = time.Now().Add(-5 * time.Minute)
+	if s := ansi.Strip(strings.Join(a.render(), "\n")); !strings.Contains(s, "Quiet for 5 minutes") {
+		t.Error(s)
+	}
+}
+
+func TestNewerVersionIsAnnounced(t *testing.T) {
+	a := app(t)
+	n := len(a.feed.entries)
+	a.Update(tickMsg(time.Now()))
+	if len(a.feed.entries) != n {
+		t.Fatal("announced without a reason")
+	}
+	a.exe = a.exe.Add(-time.Hour)
+	a.Update(tickMsg(time.Now()))
+	a.Update(tickMsg(time.Now()))
+	if len(a.feed.entries) != n+1 || !strings.Contains(a.feed.entries[n].text, "newer qrt") {
+		t.Error("a newer version must be announced exactly once")
+	}
+}
+
+// When a plan belongs to another project, the app opens it by itself.
+func TestSwitchGoesOnThere(t *testing.T) {
+	a := app(t)
+	p, err := project.Create(filepath.Join(filepath.Dir(a.p.Dir), "game"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	a.apply(engine.SwitchMsg{Dir: p.Dir, Execute: true})
+	if a.apply(engine.JobDoneMsg{}); a.next == nil {
+		t.Fatal("the switch was forgotten")
+	}
+	a.Update(open(p.Dir)())
+	defer func() { <-a.e.Stop(); a.p.Close() }()
+	if a.p.Dir != p.Dir || a.next != nil {
+		t.Fatal("the other project is not open", a.p.Dir)
+	}
+	// a stopped job goes nowhere
+	a.apply(engine.SwitchMsg{Dir: p.Dir})
+	if a.apply(engine.JobDoneMsg{Err: context.Canceled}); a.next != nil {
+		t.Fatal("a stopped job still switches")
 	}
 }

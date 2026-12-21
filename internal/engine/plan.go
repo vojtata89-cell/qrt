@@ -2,8 +2,11 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -31,6 +34,7 @@ type leadReply struct {
 	Questions     []planQuestion `json:"questions"`
 	Research      string         `json:"research"` // what Neon should look into deeply
 	Clear         bool           `json:"clear"`
+	Project       string         `json:"project"` // another project where the code really is
 }
 
 type helperReply struct {
@@ -80,7 +84,7 @@ func validHelper(r helperReply) error {
 }
 
 const leadShape = `End with a single JSON object:
-{"understanding":"2 to 4 sentences, how you understand the idea now","conflicts":["where your understanding differs from your colleague's"],"questions":[{"text":"question?","options":[{"label":"short option","desc":"what it means"}],"multi":false}],"research":"","clear":false}`
+{"understanding":"2 to 4 sentences, how you understand the idea now","conflicts":["where your understanding differs from your colleague's"],"questions":[{"text":"question?","options":[{"label":"short option","desc":"what it means"}],"multi":false}],"research":"","project":"","clear":false}`
 
 // compound commands cannot be judged and the user would have to approve them by hand
 const simpleCommands = "When you run something in the terminal, run simple commands one at a time, without loops and complex constructs."
@@ -88,16 +92,24 @@ const simpleCommands = "When you run something in the terminal, run simple comma
 // updates keep the user informed in the lower part of the screen
 const updates = "While you work, keep the user posted: before each bigger step and whenever you learn something important, write one or two plain sentences saying what you found and what you do next. No code in these updates."
 
-const leadRules = `Ask thoroughly: 3 to 5 questions per round, each with 2 to 4 options (the user can always write their own answer). Ask about what changes the result: purpose, who will use it, what it must and must not do, look, data, technology, edge cases, how to tell it is done. Do not ask what you can find in the project or what was already said. Put the recommended option first. Always ask in the first two rounds. Fill "research" with a question for deeper research only when an important decision depends on it, otherwise leave it empty, your colleague already does the ordinary searching. Later set "clear" to true, but only when another answer would no longer change the plan. Write simply and without jargon. Do not change anything, only read. ` + simpleCommands
+const leadRules = `Ask thoroughly: 3 to 5 questions per round, each with 2 to 4 options (the user can always write their own answer). Ask about what changes the result: purpose, who will use it, what it must and must not do, look, data, technology, edge cases, how to tell it is done. Do not ask what you can find in the project or what was already said. Put the recommended option first. Always ask in the first two rounds. Fill "research" with a question for deeper research only when an important decision depends on it, otherwise leave it empty, your colleague already does the ordinary searching. When the code the idea is about is in another project of the user and not in this folder, put the name of that project into "project" right away and the app offers to switch there, otherwise leave it empty. Later set "clear" to true, but only when another answer would no longer change the plan. Write simply and without jargon. Do not change anything, only read. ` + simpleCommands
 
 const helperShape = updates + ` End with a single JSON object:
-{"understanding":"2 to 4 sentences, how you understand the idea now","findings":["specific finding, with a link if it is from the web"],"questions":["what else your colleague should ask the user"]}`
+{"understanding":"2 to 4 sentences, how you understand the idea now","findings":["specific finding, with the name of the site if it is from the web"],"questions":["what else your colleague should ask the user"]}
+Never copy long redirect addresses from search results, name the site instead.`
+
+// cheap keeps research from reading a whole project before anybody knows what
+// matters in it.
+const cheap = "Keep it cheap, every file you open is paid for again in each later step. Find out where the idea belongs and open only the parts it touches: search with grep, read excerpts of a few dozen lines instead of whole files and finish within about 15 steps. Do not go through the rest of the project."
+
+// redirects are addresses of search results. They are hundreds of random
+// characters long, models break them or get stuck copying them.
+var redirects = regexp.MustCompile(`https?://vertexaisearch\.cloud\.google\.com/[\w\-/?=&%]*`)
 
 type helperOut struct {
-	who     agent.Worker
-	r       helperReply
-	session string
-	err     error
+	who agent.Worker
+	r   helperReply
+	err error
 }
 
 type planner struct {
@@ -106,30 +118,100 @@ type planner struct {
 	leadDir     string
 	helpDir     string
 	leadSession string
-	helpSession map[agent.Worker]string
 	idea        string
 	transcript  strings.Builder
 	last        helperReply
+	round       int            // finished rounds of questions
+	ready       bool           // nothing more to ask, the plan can be written
+	stayed      bool           // the user was asked about switching the project
 	wg          sync.WaitGroup // research still running
 }
 
-// Plan talks the idea through and writes the plan.
+// savedPlanning is an interview that did not get to a plan yet.
+type savedPlanning struct {
+	Idea    string      `json:"idea"`
+	Answers string      `json:"answers"`
+	Found   helperReply `json:"found"`
+	Round   int         `json:"round"`
+	Ready   bool        `json:"ready"`
+}
+
+func (e *Engine) planningPath() string { return e.P.StatePath("planning.json") }
+
+func (p *planner) save() {
+	b, err := json.Marshal(savedPlanning{p.idea, p.transcript.String(), p.last, p.round, p.ready})
+	if err == nil {
+		err = os.WriteFile(p.e.planningPath(), b, 0o600)
+	}
+	if err != nil {
+		p.e.bad("qrt", "the answers could not be stored: %v", err)
+	}
+}
+
+// Unfinished returns the idea of an interrupted planning, or an empty text.
+func (e *Engine) Unfinished() string { return e.unfinishedPlanning().Idea }
+
+func (e *Engine) unfinishedPlanning() savedPlanning {
+	var s savedPlanning
+	if b, err := os.ReadFile(e.planningPath()); err == nil && json.Unmarshal(b, &s) != nil {
+		return savedPlanning{}
+	}
+	return s
+}
+
+// Plan talks the idea through and writes the plan. Without an idea it goes on
+// with the planning that was interrupted.
 func (e *Engine) Plan(idea string) error {
+	if idea == "" && e.Unfinished() == "" {
+		return errors.New("write your idea after /plan")
+	}
 	return e.start(func(ctx context.Context) error {
 		defer e.logSpending()
-		return e.plan(ctx, idea)
+		old := e.unfinishedPlanning()
+		if idea != "" && old.Idea != "" {
+			a, err := e.choose(ctx, "qrt", "An earlier planning is not finished", fmt.Sprintf("%s\n\n%d rounds of questions are answered.", clip(old.Idea, 600), old.Round),
+				Option{"Start the new one", "the earlier answers are dropped"}, Option{"Continue the earlier one", "your new idea is not used"})
+			if err != nil {
+				return err
+			}
+			switch a {
+			case "Continue the earlier one":
+				idea = ""
+			case "Start the new one":
+				old = savedPlanning{}
+			default:
+				return nil
+			}
+		}
+		if idea == "" {
+			return e.plan(ctx, old.Idea, old)
+		}
+		return e.plan(ctx, idea, savedPlanning{})
 	})
 }
 
-func (e *Engine) plan(ctx context.Context, idea string) error {
+func (e *Engine) plan(ctx context.Context, idea string, old savedPlanning) (err error) {
 	e.hear(idea)
 	lead := e.available(e.config().Lead)
-	if d, err := e.P.Dirty(ctx); err != nil {
-		return err
-	} else if len(d) > 0 {
-		e.log("qrt", "", "while planning, agents see the last commit, not uncommitted changes")
+	p := &planner{e: e, lead: lead, idea: idea, last: old.Found, round: old.Round, ready: old.Ready}
+	p.transcript.WriteString(old.Answers)
+	if dir := e.meant(idea); dir != "" {
+		if gone, err := p.elsewhere(ctx, dir); err != nil || gone {
+			if gone { // it goes on there
+				os.Remove(e.planningPath())
+			}
+			return err
+		}
 	}
-	p := &planner{e: e, lead: lead, idea: idea, helpSession: map[agent.Worker]string{}}
+	if ok, err := e.visible(ctx); err != nil || !ok {
+		return err
+	}
+	p.save()
+	defer func() {
+		if err != nil && e.Unfinished() != "" {
+			e.log("qrt", "", "the answers are kept, /plan without an idea continues from here")
+		}
+	}()
 	p.help = e.pick(lead, agent.Helium, agent.Sonnet, agent.Neon, agent.Opus) // empty when the lead is alone
 	for _, x := range []struct {
 		name string
@@ -142,15 +224,27 @@ func (e *Engine) plan(ctx context.Context, idea string) error {
 		defer w.Remove()
 		*x.dir = w.Dir
 	}
-	e.log("You", "team", "%s", idea)
+	if old.Idea == "" {
+		e.log("You", "team", "%s", idea)
+	} else {
+		e.log("qrt", "team", "continuing the planning of: %s", idea)
+	}
 	// background research must end before its folder disappears
 	ictx, cancel := context.WithCancel(ctx)
 	defer p.wg.Wait()
 	defer cancel()
-	action, err := p.interview(ictx)
-	if err != nil || action == "cancel" {
-		return err
+	action := ""
+	if !p.ready {
+		if action, err = p.interview(ictx); err != nil {
+			return err
+		}
 	}
+	if action == "cancel" {
+		os.Remove(e.planningPath())
+		return nil
+	}
+	p.ready = true
+	p.save()
 	pl, err := p.write(ctx)
 	if err != nil {
 		return err
@@ -158,6 +252,7 @@ func (e *Engine) plan(ctx context.Context, idea string) error {
 	if err := e.P.SavePlan(pl); err != nil {
 		return err
 	}
+	os.Remove(e.planningPath())
 	list := ""
 	for _, t := range pl.Tasks {
 		list += fmt.Sprintf("\n- %s %s (%s)", t.ID, t.Title, t.Agent.Label())
@@ -166,13 +261,34 @@ func (e *Engine) plan(ctx context.Context, idea string) error {
 	if action == "execute" {
 		return e.execute(ctx)
 	}
-	a, err := e.choose(ctx, string(p.lead), "The plan is ready", pl.Markdown(),
+	a, cerr := e.choose(ctx, string(p.lead), "The plan is ready", pl.Markdown(),
 		Option{"Run it", "the agents start working"},
 		Option{"Keep it for later", "change it with /edit plan and run it with /execute"})
-	if err != nil || a != "Run it" {
-		return err
+	if cerr != nil || a != "Run it" {
+		return cerr
 	}
 	return e.execute(ctx)
+}
+
+// visible offers to commit first, because the models plan in a copy of the last
+// commit and would not see newer work.
+func (e *Engine) visible(ctx context.Context) (bool, error) {
+	d, err := e.P.Dirty(ctx)
+	if err != nil || len(d) == 0 {
+		return err == nil, err
+	}
+	a, err := e.choose(ctx, "qrt", "The project has uncommitted changes", "The models plan from the last commit and will not see these files as they are now:\n"+strings.Join(d, "\n"),
+		Option{"Commit and continue", "commits all the files above, only on this computer"}, Option{"Plan without them", "the models see the older state"})
+	if err != nil {
+		return false, err
+	}
+	switch a {
+	case "Commit and continue":
+		return true, e.P.CommitAll(ctx, "State before planning")
+	case "Plan without them":
+		return true, nil
+	}
+	return false, nil
 }
 
 func tasks(n int) string {
@@ -187,14 +303,16 @@ func (p *planner) research(ctx context.Context, who agent.Worker, prompt string)
 		return nil
 	}
 	out := make(chan helperOut, 1)
-	session := p.helpSession[who]
+	first := p.transcript.Len() == 0 // later prompts have everything in them
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		r, s, err := runJSON(ctx, p.e, turn{who: who, web: true, task: "Research for " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(), recall: true,
-			with:    p.lead.Label() + " leads the planning and asks the user questions. You report to " + p.lead.Label() + ", who compares your view with their own.",
-			session: session, prompt: prompt}, validHelper)
-		out <- helperOut{who, r, s, err}
+		// Every research starts a new conversation. While the user answers, the
+		// app of the model forgets the old one and all of it would be paid again.
+		r, _, err := runJSON(ctx, p.e, turn{who: who, web: true, task: "Research for " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(), recall: first,
+			with:   p.lead.Label() + " leads the planning and asks the user questions. You report to " + p.lead.Label() + ", who compares your view with their own.",
+			prompt: prompt}, validHelper)
+		out <- helperOut{who, r, err}
 	}()
 	return out
 }
@@ -210,15 +328,16 @@ func (p *planner) take(ctx context.Context, c <-chan helperOut) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if h.session != "" {
-		p.helpSession[h.who] = h.session
-	}
 	if h.err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		p.e.bad(h.who.Label(), "research failed: %s", firstLine(h.err.Error()))
 		return nil
+	}
+	h.r.Understanding = redirects.ReplaceAllString(h.r.Understanding, "web search")
+	for i, f := range h.r.Findings {
+		h.r.Findings[i] = redirects.ReplaceAllString(f, "web search")
 	}
 	// findings add up, the latest understanding wins
 	note := h.r.Understanding
@@ -227,6 +346,7 @@ func (p *planner) take(ctx context.Context, c <-chan helperOut) error {
 	}
 	h.r.Findings = append(p.last.Findings, h.r.Findings...)
 	p.last = h.r
+	p.save()
 	p.e.log(h.who.Label(), p.lead.Label(), "%s", note)
 	return nil
 }
@@ -241,18 +361,25 @@ func (p *planner) partners() string {
 
 func (p *planner) interview(ctx context.Context) (string, error) {
 	e := p.e
-	bg := p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+
-		"\n\nYour colleague is asking the user questions. Meanwhile, go through the project in the current folder and search the web: similar solutions, suitable libraries, current versions, limits and risks. Do not change anything. "+simpleCommands+"\n"+helperShape)
+	var bg <-chan helperOut
+	if p.last.Understanding == "" {
+		bg = p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+
+			"\n\nYour colleague is asking the user questions. Meanwhile, go through the project in the current folder and search the web: similar solutions, suitable libraries, current versions, limits and risks. "+cheap+" The details come later with the user's answers. Do not change anything. "+simpleCommands+"\n"+helperShape)
+	}
 	prompt := "You help the user clarify an idea that will then become a plan for a team of AI agents.\n\nIdea:\n" +
-		p.idea + "\n\nThe project is in the current folder, take a quick look around. " + leadRules + "\n" + leadShape
-	for round := 1; ; round++ {
+		p.idea + "\n\nThe project is in the current folder, take a quick look around. "
+	if p.round > 0 {
+		prompt += fmt.Sprintf("\n\nThe planning was interrupted after round %d and goes on now. Do not ask again what is answered here:\n%s\nWhat your colleague found:\n%s\n", p.round, p.transcript.String(), p.last.text())
+	}
+	prompt += leadRules + "\n" + leadShape
+	for round := p.round + 1; ; round++ {
 		e.emit(PhaseMsg{fmt.Sprintf("planning · round %d", round)})
 		r, s, err := runJSON(ctx, e, turn{who: p.lead, task: "Questions for you", dir: p.leadDir, recall: true, with: p.partners(), session: p.leadSession, prompt: prompt},
 			func(r leadReply) error {
 				if err := validLead(r); err != nil {
 					return err
 				}
-				if len(r.Questions) == 0 && !(r.Clear && round > minRounds) {
+				if len(r.Questions) == 0 && e.sibling(r.Project) == "" && !(r.Clear && round > minRounds) {
 					return errors.New("questions are missing, keep asking for now")
 				}
 				return nil
@@ -262,6 +389,11 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 		}
 		if err != nil {
 			return "", err
+		}
+		if dir := e.sibling(r.Project); dir != "" && !p.stayed {
+			if gone, err := p.elsewhere(ctx, dir); err != nil || gone {
+				return "cancel", err
+			}
 		}
 		if len(r.Questions) == 0 || round > maxRounds {
 			e.log(p.lead.Label(), "", "everything is clear, writing the plan")
@@ -306,6 +438,8 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 			short += fmt.Sprintf("\n- %s %s", agent.Clean(q.Text), agent.Clean(a))
 		}
 		p.transcript.WriteString(qa.String())
+		p.round = round
+		p.save()
 		e.log("You", "team", "answered %d of %d questions:%s", n, len(r.Questions), short)
 		if err := p.take(ctx, bg); err != nil {
 			return "", err
@@ -314,15 +448,16 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 			return rep.Action, nil
 		}
 		// the helper says how it understands things now and the lead compares both views
-		h := p.research(ctx, p.help, "The user answered:\n"+qa.String()+
-			"\nWork out what the user wants again, with these answers. Search only for what newly follows from them.\n"+helperShape)
+		h := p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+"\n\nAll answers so far, the newest are last:\n"+p.transcript.String()+
+			"\nWhat you already found, do not verify or repeat it:\n"+p.last.text()+
+			"\nWork out what the user wants again, with the newest answers. Search only for what newly follows from them. "+cheap+" Do not change anything. "+simpleCommands+"\n"+helperShape)
 		if err := p.take(ctx, h); err != nil {
 			return "", err
 		}
 		// deeper research runs only when the lead asked for it
 		if bg = nil; r.Research != "" {
 			bg = p.research(ctx, e.pick(p.lead, agent.Neon, agent.Helium, agent.Sonnet, agent.Opus), "We are planning this idea with the user:\n"+p.idea+"\n\nAnswers so far:\n"+p.transcript.String()+
-				"\nLook deeply into this, on the web and in the project: "+r.Research+"\nDo not change anything. "+simpleCommands+"\n"+helperShape)
+				"\nLook deeply into this, on the web and in the project: "+r.Research+"\nOpen what the question needs and nothing else, search with grep instead of reading whole files. Do not change anything. "+simpleCommands+"\n"+helperShape)
 		}
 		prompt = "The user's answers:\n" + qa.String()
 		if p.help != "" {
@@ -380,7 +515,8 @@ Rules:
 - The user wants neon to write the biggest code: give it every larger coding task if it is on the team. Searching and smaller code go to sonnet and helium, who are about as good and check each other. Opus approves what neon writes.
 - At most %d of opus and sonnet and %d of neon and helium work at the same time. Another model then reviews every task.
 - Every task has the overhead of starting an agent and a review. So make larger complete tasks, add small things to a related task and give a small project a single task. Still, let whatever can run in parallel.
-- Do not plan a final verification, the app does it.
+- Do not plan a final verification and do not write rules about commits, the app takes care of both.
+- Put the biggest work first. A small task may run beside it, but nothing waits for a small task it does not really need. A task depends on another one only when it needs its result.
 - Tasks that do not depend on each other must not change the same files. Put the shared base into the first task.
 - Every task must make sense on its own, the agent sees only the summary and its own task.
 - Do not add anything beyond the request. Write what stayed unclear into the summary as an assumption.
@@ -398,7 +534,7 @@ Rules:
 	critic := e.reviewer(p.lead)
 	c, _, err := runJSON(ctx, e, turn{who: critic, task: "Reviewing the plan of " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(),
 		with: p.lead.Label() + " wrote the plan and gets your comments.",
-		prompt: "Check your colleague's plan against what the user wanted. Look only for real problems: missing things, extra things, wrong dependencies, tasks changing the same files, unrealistic steps. Do not change anything.\n\n" +
+		prompt: "Check your colleague's plan against what the user wanted. Look only for real problems: missing things, extra things, wrong dependencies, tasks changing the same files, unrealistic steps. The plan comes from research that is already paid for, so do not repeat it: judge the plan by its text and look into the project only where a mistake would break it. For that, " + narrowCheck + " Do not change anything.\n\n" +
 			"Idea:\n" + p.idea + "\n\nThe user's answers:\n" + p.transcript.String() + "\nPlan:\n" + pl.Markdown() +
 			"\nEnd with a single JSON object: {\"ok\":true,\"issues\":[\"specific problem and how to fix it\"]}"},
 		func(c critique) error {

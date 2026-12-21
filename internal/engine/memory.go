@@ -27,6 +27,7 @@ const (
 	keepTalk    = 400  // messages kept in memory
 	recentTalk  = 24   // messages a model gets at most
 	longMessage = 1500 // a longer one is shortened for the others
+	ownMessage  = 4000 // more is kept for the one who wrote or got it
 	allTalk     = 14000
 )
 
@@ -35,10 +36,57 @@ type memory struct {
 	Chat  map[agent.Worker]string    `json:"chat"`  // sessions of claude and agy
 	Heard map[agent.Worker]time.Time `json:"heard"` // until when each knows the conversation
 	Told  map[agent.Worker]string    `json:"told"`  // the last introduction each got
+	Size  map[agent.Worker]int       `json:"size"`  // how long the session is, in tokens
+	Last  map[agent.Worker]time.Time `json:"last"`  // when it was last used
+	Open  map[agent.Worker]bool      `json:"open"`  // the last turn did not get to its end
+}
+
+func newMemory() memory {
+	return memory{map[agent.Worker]string{}, map[agent.Worker]time.Time{}, map[agent.Worker]string{},
+		map[agent.Worker]int{}, map[agent.Worker]time.Time{}, map[agent.Worker]bool{}}
+}
+
+const (
+	hugeSession = 200_000 // tokens, from here on every step is expensive
+	longSession = 60_000  // too much to load again after the app forgot it
+	coldAfter   = time.Hour
+	// Gemini forgets a loaded conversation within two minutes, then all of it
+	// is paid for again
+	coldGemini = 2 * time.Minute
+	longGemini = 100_000
+)
+
+// renew starts a new conversation for a model whose old one became too long.
+// Every step pays for the whole length, and after a while it is even loaded
+// from scratch. The model gets the introduction and the shared conversation.
+func (e *Engine) renew(w agent.Worker) {
+	e.mu.Lock()
+	size, known := e.mem.Size[w]
+	old := e.mem.Chat[w] != "" && !e.mem.Open[w] &&
+		(!known || size > hugeSession || (size > longSession && time.Since(e.mem.Last[w]) > coldAfter) ||
+			(w.Kind() == agent.Gemini && size > longGemini && time.Since(e.mem.Last[w]) > coldGemini))
+	if old {
+		e.forget(w)
+	}
+	e.mu.Unlock()
+	if old {
+		e.emit(LogMsg{From: "qrt", Text: w.Label() + " starts a new conversation to save the limit, the old one got too long. It knows what was said."})
+	}
+}
+
+// forget drops the session of a model. Call it with the lock held.
+func (e *Engine) forget(w agent.Worker) {
+	delete(e.mem.Chat, w)
+	delete(e.mem.Told, w)
+	delete(e.mem.Heard, w)
+	delete(e.mem.Size, w)
+	delete(e.mem.Open, w)
+	delete(e.restored, w)
+	e.saveMemory()
 }
 
 func (e *Engine) loadMemory() {
-	e.mem = memory{map[agent.Worker]string{}, map[agent.Worker]time.Time{}, map[agent.Worker]string{}}
+	e.mem = newMemory()
 	e.restored = map[agent.Worker]bool{}
 	if b, err := os.ReadFile(e.P.StatePath("state.json")); err == nil {
 		var m memory
@@ -46,6 +94,9 @@ func (e *Engine) loadMemory() {
 			maps.Copy(e.mem.Chat, m.Chat)
 			maps.Copy(e.mem.Heard, m.Heard)
 			maps.Copy(e.mem.Told, m.Told)
+			maps.Copy(e.mem.Size, m.Size)
+			maps.Copy(e.mem.Last, m.Last)
+			maps.Copy(e.mem.Open, m.Open)
 		}
 	}
 	for w := range e.mem.Chat {
@@ -88,7 +139,7 @@ func (e *Engine) ForgetChat() {
 	os.Rename(e.P.StatePath("talk.jsonl"), e.P.StatePath("talk.old.jsonl"))
 	os.Remove(e.P.StatePath("state.json"))
 	e.talk = nil
-	e.mem = memory{map[agent.Worker]string{}, map[agent.Worker]time.Time{}, map[agent.Worker]string{}}
+	e.mem = newMemory()
 	e.restored = map[agent.Worker]bool{}
 }
 
@@ -133,7 +184,7 @@ func person(s string) string {
 
 // digest writes down messages for a model, the newest ones win when there is
 // too much. Call it with the lock held.
-func (e *Engine) digest(news []Said) string {
+func (e *Engine) digest(news []Said, me agent.Worker) string {
 	if len(news) == 0 {
 		return ""
 	}
@@ -145,7 +196,11 @@ func (e *Engine) digest(news []Said) string {
 		if s.To != "" {
 			to = " to " + person(s.To)
 		}
-		l := fmt.Sprintf("[%s, %s%s] %s", s.At.Format("Jan 2 15:04"), person(s.From), to, clip(s.Text, longMessage))
+		limit := longMessage
+		if s.From == me.Label() || s.To == me.Label() {
+			limit = ownMessage
+		}
+		l := fmt.Sprintf("[%s, %s%s] %s", s.At.Format("Jan 2 15:04"), person(s.From), to, clip(s.Text, limit))
 		if size += len(l); size > allTalk && len(out) > 0 {
 			break
 		}
@@ -175,6 +230,9 @@ func (e *Engine) context(w agent.Worker) string {
 		e.mem.Told[w] = about
 	}
 	fresh := e.mem.Chat[w] == ""
+	if e.mem.Open[w] && !fresh {
+		b.WriteString("Your last turn was interrupted before you finished: the user stopped it or the app was closed. What you changed in files stayed. If you continue that work, look at git status first and do not start over.\n\n")
+	}
 	var news []Said
 	for _, s := range e.talk {
 		// its own messages it remembers itself, unless it starts from scratch
@@ -183,7 +241,7 @@ func (e *Engine) context(w agent.Worker) string {
 		}
 	}
 	e.mem.Heard[w] = time.Now()
-	if d := e.digest(news); d != "" {
+	if d := e.digest(news, w); d != "" {
 		b.WriteString("The shared conversation since your last message. It covers planning, chat and work on tasks:\n" + d + "\n")
 	}
 	if b.Len() > 0 {

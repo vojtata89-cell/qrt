@@ -71,8 +71,8 @@ func (w Worker) Reviewer() Worker {
 
 // Stronger returns the stronger member that takes over after failures.
 func (w Worker) Stronger() Worker {
-	if w == Neon {
-		return Opus
+	if w == Neon || w == Opus {
+		return Opus // nobody is stronger than Opus, it keeps its task
 	}
 	return Neon
 }

@@ -18,6 +18,7 @@ type use struct {
 	Task    string       `json:"task,omitempty"`
 	Who     agent.Worker `json:"who"`
 	Tokens  int          `json:"tokens"`
+	Wrote   int          `json:"wrote,omitempty"` // the rest of the tokens was reading
 }
 
 func loadUsage() []use {
@@ -37,14 +38,15 @@ func loadUsage() []use {
 	return out
 }
 
-func (e *Engine) spend(t turn, tokens int) {
+func (e *Engine) spend(t turn, res agent.Result) {
+	tokens := res.Tokens
 	if tokens == 0 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.used[t.who] += tokens
-	u := use{At: time.Now(), Project: e.P.Dir, Who: t.who, Tokens: tokens, Task: t.id}
+	u := use{At: time.Now(), Project: e.P.Dir, Who: t.who, Tokens: tokens, Wrote: res.Wrote, Task: t.id}
 	if t.id != "" {
 		u.Plan = e.planName
 	}

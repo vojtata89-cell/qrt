@@ -85,13 +85,6 @@ func window(w agent.Window, now time.Time) string {
 	return bar(used, 8) + fg.Render(fmt.Sprintf("%3.0f %%", used*100))
 }
 
-func tokens(n int) string {
-	if n < 1000 {
-		return fmt.Sprintf("%d tokens", n)
-	}
-	return fmt.Sprintf("%dk tokens", (n+500)/1000)
-}
-
 func clock(d time.Duration) string {
 	s := int(d.Seconds())
 	if s >= 3600 {

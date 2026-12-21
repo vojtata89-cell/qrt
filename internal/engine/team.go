@@ -102,7 +102,9 @@ You can write to several, each on its own line, or to everyone with @all:. Put t
 func (e *Engine) place(me agent.Worker) string {
 	return fmt.Sprintf("You are %s, a member of a team of AI models inside qrt, a terminal app that joins Claude Code (Opus, Sonnet) and the Antigravity CLI (Neon, Helium). "+
 		"The user sees one screen: at the top a column for each model with its steps, below them shared updates where everything you write appears under your name, next to the messages of the user and the other models. "+
-		"You do not run in a separate window, all of you work with the same user on the same project.", me.Label())
+		"You do not run in a separate window, all of you work with the same user on the same project. "+
+		"Temporary files, test scripts and screenshots belong in %s ($TMPDIR), which the app cleans, not in /tmp or in the project. "+
+		"Publishing (push, release), and deleting or overwriting what the user did not just make with you, needs a clear yes from the user. When you asked and the answer is no or unclear, stop and ask again instead of guessing.", me.Label(), e.P.TempDir())
 }
 
 // where introduces a model that gets a step of planning or a task.
@@ -113,13 +115,15 @@ func (e *Engine) where(t turn) string {
 	if t.dir != e.P.Dir {
 		b.WriteString(" The current folder is a separate working copy of it.")
 	}
-	b.WriteString(e.emptyNote())
+	if t.id == "" { // a task does not look for its code elsewhere, it stops
+		b.WriteString(e.emptyNote())
+	}
 	if t.with != "" {
 		b.WriteString("\nWho you work with now: " + t.with)
 	}
 	if t.recall {
 		e.mu.Lock()
-		if d := e.digest(e.talk); d != "" {
+		if d := e.digest(e.talk, t.who); d != "" {
 			b.WriteString("\nWhat was said in the shared conversation so far:\n" + d)
 		}
 		e.mu.Unlock()
@@ -161,21 +165,49 @@ const narrowCheck = "open only the places you are pointed to, a few dozen lines 
 // checking says who checks whose work and how much.
 func checking(cfg project.Config, me agent.Worker) string {
 	s := "- A check verifies only what the work is about: " + narrowCheck + " It answers with a short verdict: what is wrong and how it should be, the rest is fine in one sentence.\n"
+	on := func(w agent.Worker) bool { return cfg.On(w) && w != me && w != cfg.Lead }
 	pair := map[agent.Worker]agent.Worker{agent.Sonnet: agent.Helium, agent.Helium: agent.Sonnet}
-	switch other, ok := pair[me]; {
-	case ok && cfg.On(other) && me != cfg.Lead:
-		s += "- You and " + other.Label() + " are about as good and work together on searching and smaller code. When you finish such work, let " + other.Label() +
-			" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, and when " + other.Label() + " asked you for the work.\n"
-		if cfg.On(agent.Neon) {
-			s += "- Bigger code is not for you two, hand it to Neon.\n"
+	if other, ok := pair[me]; ok && me != cfg.Lead {
+		if on(other) {
+			s += "- You and " + other.Label() + " are about as good and work together on searching and smaller code. When you finish such work, let " + other.Label() +
+				" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, and when " + other.Label() + " asked you for the work.\n"
 		}
-	case me == agent.Neon && me != cfg.Lead:
-		s += "- You write the biggest code and check the important things others send you. " + cfg.Lead.Label() + " approves what you write and may adjust it a little, so tell them briefly what you changed, where, and how you verified it. Do not wait for anyone else's check.\n"
+		if on(agent.Neon) {
+			s += "- Bigger code is not for you, hand it to Neon.\n"
+		}
 	}
-	if me == cfg.Lead {
-		s += "- You plan and decide, and give the work away: the biggest code to Neon, searching and smaller code to Sonnet and Helium, who check each other. Do not write it yourself unless the others would fail.\n" +
-			"- When Neon brings work, approve it or adjust it a little: look at the changes and the riskiest places, not at the whole project again. Send back only what really needs fixing.\n" +
-			"- Work of Sonnet and Helium comes checked by the other one, build on it. Look yourself only at what they mark as doubtful and briefly at what is about to be published.\n"
+	if me == agent.Neon && me != cfg.Lead {
+		s += "- You write the biggest code and check the important things: what others send you, and the changes the lead wants checked before they are committed or published. " + cfg.Lead.Label() + " approves what you write and may adjust it a little, so tell them briefly what you changed, where, and how you verified it. Do not wait for anyone else's check.\n"
+	}
+	if me != cfg.Lead {
+		return s
+	}
+	// the lead hears only about those who are on the team
+	var parts []string
+	if on(agent.Neon) {
+		parts = append(parts, "the biggest code to Neon")
+	}
+	var small []string
+	for _, w := range []agent.Worker{agent.Sonnet, agent.Helium} {
+		if on(w) {
+			small = append(small, w.Label())
+		}
+	}
+	switch len(small) {
+	case 2:
+		parts = append(parts, "searching and smaller code to Sonnet and Helium, who check each other")
+	case 1:
+		parts = append(parts, "searching and smaller code to "+small[0])
+	}
+	if len(parts) > 0 {
+		s += "- You plan and decide, and give the work away: " + strings.Join(parts, ", ") + ". Do not write it yourself unless the others would fail. A fix you see while checking is no exception when it takes more than one short edit: send it to whoever wrote the code.\n"
+	}
+	if on(agent.Neon) {
+		s += "- Reading code and diffs costs the most, so do not do it yourself. When something needs checking, such as changes before a commit or before publishing, or work someone brings, send it to Neon with what to look at. Neon checks it and you decide from its verdict, the summary of changes (git diff --stat) and what the authors report. Open code yourself only at the few places Neon marks as doubtful.\n" +
+			"- When Neon brings its own work, approve it or ask for a small change. Do not redo it and do not read all of it again.\n"
+	}
+	if len(small) == 2 {
+		s += "- Work of Sonnet and Helium comes checked by the other one, build on it.\n"
 	}
 	return s
 }
@@ -216,6 +248,6 @@ func (e *Engine) about(me agent.Worker) string {
 	}
 	b.WriteString("\nOnly the user can type app commands, you can only recommend them. When the user asks how to change something in qrt, such as the team, models, lead or permissions, " +
 		"answer from this list and do not search the project for it:\n" + e.Help +
-		"\nThe plan, if there is one, is in .qrt/plan.md. Work that needs several people for longer is better done with /plan and /execute.")
+		"\nThe plan, if there is one, is in .qrt/plan.md. When a task of it gets finished here in the conversation and its check is done, end your answer with a line such as @plan: T1 done, so that /execute does not do it again. Do not edit the status in the file yourself. Work that needs several people for longer is better done with /plan and /execute.")
 	return b.String()
 }

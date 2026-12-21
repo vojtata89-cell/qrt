@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"qrt/internal/agent"
 	"qrt/internal/project"
@@ -37,7 +39,7 @@ func (e *Engine) Chat(to []agent.Worker, role, text string) error {
 	e.queue = append(e.queue, letter{to, role, text})
 	e.mu.Unlock()
 	if busy {
-		e.emit(FlashMsg{"your message will be delivered after the current step"})
+		e.emit(FlashMsg{"delivered after the current step · start with ! to interrupt right away"})
 	}
 	e.deliver()
 	return nil
@@ -113,13 +115,14 @@ func (e *Engine) converse(ctx context.Context, t talker, role, text string, left
 	if to == "" {
 		to = "You"
 	}
+	e.renew(t.who)
 	prompt, last := text, false
 	for {
 		answer, err := e.chatTurn(ctx, t, role, prompt)
 		if err != nil {
 			return "", err
 		}
-		own, mail := e.messages(t.who, answer, t.chain)
+		own, mail := e.messages(t.who, e.planDone(answer), t.chain)
 		e.say(t.who.Label(), to, own)
 		if len(mail) == 0 || last || len(t.chain) >= maxDepth {
 			if len(t.chain) == 0 {
@@ -169,6 +172,34 @@ func letterText(from agent.Worker, text string, more bool) string {
 	return s + " This time do not send messages to others."
 }
 
+// PlanRE finds lines that mark a task of the plan as done.
+var PlanRE = regexp.MustCompile(`(?mi)^[ \t>*-]*@plan:?\*{0,2}:?[ \t]*([A-Z]\d+)[ \t]+(?:done|hotovo)[ \t.*]*$\n?`)
+
+// planDone marks tasks that were finished in the conversation, so that
+// /execute does not do them again, and returns the answer without those lines.
+func (e *Engine) planDone(s string) string {
+	found := PlanRE.FindAllStringSubmatch(s, -1)
+	if len(found) == 0 {
+		return s
+	}
+	if pl, err := e.P.LoadPlan(); err == nil {
+		for _, m := range found {
+			id := strings.ToUpper(m[1])
+			for _, t := range pl.Tasks {
+				if t.ID != id || t.Done {
+					continue
+				}
+				if err := e.P.MarkDone(id); err != nil {
+					e.bad("qrt", "could not save the status of %s to the plan: %v", id, err)
+				} else {
+					e.log("qrt", "", "%s is marked as done in the plan", id)
+				}
+			}
+		}
+	}
+	return PlanRE.ReplaceAllString(s, "")
+}
+
 type message struct {
 	to   agent.Worker
 	text string
@@ -215,10 +246,14 @@ func (e *Engine) messages(me agent.Worker, s string, chain []agent.Worker) (stri
 
 // consult lets a model that works on a task ask its colleagues.
 func (e *Engine) consult(ctx context.Context, work *turn, res agent.Result) (agent.Result, error) {
-	for left := 4; ; {
+	for {
+		left := maxAdvice - work.asked
+		if why, _ := blocked(res.Text); why != "" {
+			return res, nil // the user decides, not the colleagues
+		}
 		own, mail := e.messages(work.who, res.Text, nil)
 		res.Text = own
-		if len(mail) == 0 || left == 0 {
+		if len(mail) == 0 || left <= 0 {
 			return res, nil
 		}
 		me := work.who.Label()
@@ -230,6 +265,7 @@ func (e *Engine) consult(ctx context.Context, work *turn, res agent.Result) (age
 				continue
 			}
 			left--
+			work.asked++
 			e.say(me, m.to.Label(), m.text)
 			r, err := e.run(ctx, turn{who: m.to, web: true, dir: work.dir, id: work.id, task: "Advice for " + me + " on " + work.id, to: me, recall: true,
 				with:   me + " is working on this task in the current folder and waits for your answer.",
@@ -262,7 +298,7 @@ func (e *Engine) chatTurn(ctx context.Context, who talker, role, text string) (s
 	if t.to != "" {
 		t.task = "Answering " + t.to
 	}
-	for {
+	for again := false; ; {
 		t.prompt = e.context(w) + text
 		e.mu.Lock()
 		t.session = e.mem.Chat[w]
@@ -277,15 +313,18 @@ func (e *Engine) chatTurn(ctx context.Context, who talker, role, text string) (s
 		} else {
 			answer, err = e.answer(ctx, t)
 		}
+		var stuck stuckError
+		if errors.As(err, &stuck) && !again {
+			old, again = true, true // a clean start gets it out of the loop
+		}
 		if err == nil || !old || ctx.Err() != nil {
 			return answer, err
 		}
 		// the app no longer has the session from last time, start a new one
 		// from the stored conversation
 		e.mu.Lock()
-		delete(e.mem.Chat, w)
+		e.forget(w)
 		e.mu.Unlock()
-		e.unlearn(w)
 	}
 }
 
@@ -299,10 +338,23 @@ func (e *Engine) unlearn(w agent.Worker) {
 }
 
 func (e *Engine) answer(ctx context.Context, t turn) (string, error) {
+	e.mu.Lock()
+	e.mem.Open[t.who] = true
+	e.saveMemory()
+	e.mu.Unlock()
 	res, err := e.run(ctx, t)
 	e.mu.Lock()
 	if res.Session != "" {
 		e.mem.Chat[t.who] = res.Session
+	}
+	if res.Context > 0 || err == nil {
+		e.mem.Size[t.who] = res.Context
+	}
+	e.mem.Last[t.who] = time.Now()
+	if err == nil {
+		delete(e.mem.Open, t.who)
+	} else if ctx.Err() == nil {
+		e.restored[t.who] = true // the session may be broken, the next failure drops it
 	}
 	lost := err != nil && e.mem.Chat[t.who] == ""
 	e.saveMemory()

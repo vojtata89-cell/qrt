@@ -5,9 +5,11 @@ A quartet of models, Opus, Neon, Sonnet and Helium, working together in one term
 ## Start
 
 ```
-go build -o qrt .
-./qrt            # or ./qrt project-folder
+./install.sh     # needs Go, builds the app and adds the command qrt
+qrt              # or qrt project-folder
 ```
+
+Run `./install.sh` again after an update. An open window tells you when it still runs the old version.
 
 1. `/new name` creates a project in `~/projects`, `/open` opens an existing one.
 2. `/plan idea` starts the questions. Meanwhile another model searches the web and the project.
@@ -32,6 +34,7 @@ Keyboard:
 | `ctrl+y` | copy the last message |
 | `alt+o` or `/status` | tasks of the plan and spent tokens |
 | `alt+p` | pause and resume |
+| `alt+enter`, `ctrl+j` | new line in the message |
 | `esc` | close a view, clear the text |
 
 Dragging the mouse marks text and copies it when you let go. `ctrl+←/→` jumps over words in the text you write.
@@ -54,9 +57,25 @@ When a task fails review twice, a stronger model takes over. When an app has les
 - All models share one conversation. It includes planning, chat and work on tasks, so what you told Opus in `/plan` is known to Sonnet in the chat. It is kept after you close the app, `/clear` starts a new one.
 - Every model knows which app and project it is in, who is on the team, who leads and who is writing to it.
 - They write to each other, for example `Sonnet → Opus`. The one who is asked can ask someone else. During `/execute` they can ask for advice too.
-- Sonnet and Helium check each other, Opus approves what Neon writes. Checks stay small: only what the work is about.
+- Sonnet and Helium check each other. Neon checks code and changes before commits for Opus, and Opus approves from its verdict instead of reading the code itself. Checks stay small: only what the work is about.
 - Opus decides the approach for bigger work and gets called when tests keep failing.
-- You can write while they work, the message waits for the next step. `@all hello` asks everyone.
+- You can write while they work, the message waits for the next step. With `!` at the beginning it interrupts the working model right away, for example `! do not push yet`. `@all hello` asks everyone.
+- Publishing and deleting needs your clear yes. This is an instruction for the models. To be asked by the app itself, set it in `/permissions`.
+
+### When something goes wrong
+
+- A model that repeats the same text, or says nothing for 15 minutes with no step running, is stopped and starts once more.
+- A plan or an idea that belongs to another project is recognized before any work. The app offers to switch there and takes the plan and your answers along.
+- A task that cannot be done, or one where no file changed, is not reviewed again and again and no stronger model takes it over. Everybody waits and the app asks you. `enter` stops the plan.
+- A task gets at most 6 reviews. After every 500k tokens in one job the app asks whether to go on. It asks between steps, so a step that already runs is finished first.
+- `/stop`, `/quit` or closing the window keeps the work. `/plan` without an idea continues interrupted planning, `/execute` continues unfinished tasks, and a model you talk to remembers what it was doing.
+- A task finished in the conversation instead of `/execute` is marked as done in the plan by the models.
+
+### Saving the limit
+
+- A conversation longer than 200k tokens, or 60k after an hour of silence, is replaced by a new one. The model gets a summary of what was said, so it does not pay for the whole history with every step.
+- Gemini forgets a loaded conversation within minutes, so one over 100k tokens is replaced after 2 minutes of silence, and every research during planning starts a new one.
+- The column shows how much a model read and how much it wrote. `/status` says which limit it comes from.
 
 The team does not pay off for small things. It is cheaper to give those to one model, for example `@sonnet fix the typo`.
 
@@ -66,9 +85,9 @@ The team does not pay off for small things. It is cheaper to give those to one m
 - `.qrt/roles/*.md`: your own roles, the header can set `agent` and `model`
 - `.qrt/commands/*.md`: your own commands, `$ARGS` is replaced by the text after the command
 - `~/.config/qrt/`: models, permissions, the conversation of each project and spent tokens
-- `~/.cache/qrt/`: temporary working copies
+- `~/.cache/qrt/`: temporary working copies and temporary files of the models, cleaned after a day
 
-Unfinished work stays in a branch named `qrt/<task>-<number>`.
+The permissions you choose apply to projects you open for the first time too. Unfinished work stays in a branch named `qrt/<task>-<number>` until the task is done.
 
 ## Tests
 

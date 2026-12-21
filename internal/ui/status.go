@@ -53,9 +53,9 @@ func (a *App) statusView(h int) []string {
 		}
 	}
 	add("")
-	add(dim.Render(fit("tokens", 10) + fmt.Sprintf("%10s%10s%10s", "this plan", "today", "7 days")))
+	add(dim.Render(fit("tokens", 10) + fmt.Sprintf("%10s%10s%10s   %s", "this plan", "today", "7 days", "taken from")))
 	for _, w := range agent.Workers {
-		add(fit(workerStyle(w).Render(w.Label()), 10) + fg.Render(fmt.Sprintf("%10s%10s%10s", short(o.Plan[w]), short(o.Today[w]), short(o.Week[w]))))
+		add(fit(workerStyle(w).Render(w.Label()), 10) + fg.Render(fmt.Sprintf("%10s%10s%10s", short(o.Plan[w]), short(o.Today[w]), short(o.Week[w]))) + dim.Render("   "+w.Kind().Label()+" limit"))
 	}
 	add("")
 	add(dim.Render("Today and 7 days count all projects. The limits are at the top right."))

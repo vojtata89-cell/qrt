@@ -85,6 +85,7 @@ func (f *feed) close(lane string) {
 // so it is clear who writes to whom.
 func (f *feed) finish(e *entry) {
 	e.lane, e.lines = "", nil
+	e.text = engine.PlanRE.ReplaceAllString(e.text, "")
 	at := engine.MailRE.FindAllStringSubmatchIndex(e.text, -1)
 	if len(at) == 0 {
 		return

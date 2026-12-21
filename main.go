@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -47,7 +49,7 @@ func main() {
 			app.Notes = append(app.Notes, x.without)
 		}
 	}
-	prog := tea.NewProgram(app)
+	prog := tea.NewProgram(app, tea.WithoutSignalHandler())
 
 	// text arrives in tiny pieces, so it is sent in batches
 	go func() {
@@ -66,7 +68,16 @@ func main() {
 			prog.Send(batch)
 		}
 	}()
-	if _, err := prog.Run(); err != nil {
+	// closing the terminal window must not lose the work of the agents
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		prog.Send(ui.CloseMsg{})
+	}()
+	_, err := prog.Run()
+	app.Shutdown()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

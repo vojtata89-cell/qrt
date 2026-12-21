@@ -18,8 +18,12 @@ type fake struct {
 	mu    sync.Mutex
 	f     func(ctx context.Context, r agent.Request, perm agent.OnPerm) (string, error)
 	calls []agent.Request
-	now   int
-	peak  int
+	// stream sends events before the answer, length is how long the session is
+	stream func(ctx context.Context, r agent.Request, ev agent.OnEvent)
+	length int
+	polite bool // reports a regular end when it is stopped, like agy
+	now    int
+	peak   int
 }
 
 func (f *fake) Run(ctx context.Context, r agent.Request, ev agent.OnEvent, perm agent.OnPerm) (agent.Result, error) {
@@ -29,11 +33,20 @@ func (f *fake) Run(ctx context.Context, r agent.Request, ev agent.OnEvent, perm 
 	f.peak = max(f.peak, f.now)
 	f.mu.Unlock()
 	defer func() { f.mu.Lock(); f.now--; f.mu.Unlock() }()
+	if f.stream != nil {
+		f.stream(ctx, r, ev)
+		if ctx.Err() != nil && f.polite {
+			return agent.Result{Session: "cut"}, nil
+		}
+		if ctx.Err() != nil {
+			return agent.Result{Session: "cut", Tokens: 500}, ctx.Err()
+		}
+	}
 	s, err := f.f(ctx, r, perm)
 	if err != nil {
 		return agent.Result{Text: s}, err
 	}
-	return agent.Result{Text: s, Session: "s", Tokens: 1000}, nil
+	return agent.Result{Text: s, Session: "s", Tokens: 1000, Wrote: 100, Context: f.length}, nil
 }
 func (f *fake) Limits(context.Context) (agent.Limits, error) { return agent.Limits{}, nil }
 func (f *fake) Models(context.Context) ([]string, error)     { return nil, nil }
@@ -48,6 +61,7 @@ type rig struct {
 	logs   []string
 	titles []string
 	answer func(*Dialog) Reply
+	gone   []SwitchMsg
 }
 
 func pick(label string) Reply { return Reply{Answers: [][]string{{label}}} }
@@ -78,6 +92,10 @@ func setup(t *testing.T) *rig {
 			if f != nil {
 				go m.D.Answer(f(m.D))
 			}
+		case SwitchMsg:
+			r.mu.Lock()
+			r.gone = append(r.gone, m)
+			r.mu.Unlock()
 		case JobDoneMsg:
 			r.done <- m.Err
 		}
@@ -851,7 +869,7 @@ func TestNeonWritesBiggerCode(t *testing.T) {
 // biggest code, Sonnet and Helium work together and check each other.
 func TestTeamRoles(t *testing.T) {
 	r := setup(t)
-	for w, x := range map[agent.Worker]string{agent.Opus: "approve it or adjust it a little", agent.Helium: "let Sonnet check it",
+	for w, x := range map[agent.Worker]string{agent.Opus: "approve it or ask for a small change", agent.Helium: "let Sonnet check it",
 		agent.Sonnet: "let Helium check it", agent.Neon: "approves what you write"} {
 		if !strings.Contains(r.e.about(w), x) {
 			t.Errorf("%s does not know its part", w)
@@ -862,7 +880,7 @@ func TestTeamRoles(t *testing.T) {
 			t.Errorf("%s is checked by %s", w, got)
 		}
 	}
-	if r.e.stronger(agent.Sonnet) != agent.Neon || r.e.stronger(agent.Helium) != agent.Neon {
+	if r.e.stronger(agent.Sonnet) != agent.Neon || r.e.stronger(agent.Helium) != agent.Neon || r.e.stronger(agent.Opus) != agent.Opus {
 		t.Error("harder work does not go to Neon")
 	}
 	// Helium asks Sonnet for a check, at its own thinking level, kept small
@@ -888,5 +906,67 @@ func TestTeamRoles(t *testing.T) {
 	r.e.Reload()
 	if strings.Contains(r.e.about(agent.Helium), "let Sonnet check") {
 		t.Error("checks go to Sonnet, who is off the team")
+	}
+}
+
+// The lead decides from Neon's check and does not read the code itself.
+func TestLeadLeavesReadingToNeon(t *testing.T) {
+	r := setup(t)
+	if a := r.e.about(agent.Opus); !strings.Contains(a, "send it to Neon") || !strings.Contains(a, "do not do it yourself") {
+		t.Error("the lead reads code itself")
+	}
+	if !strings.Contains(r.e.about(agent.Neon), "the changes the lead wants checked") {
+		t.Error("Neon does not know it checks changes for the lead")
+	}
+	// in /execute the lead gets only the summary of Neon's changes
+	var review string
+	r.g.f = worker
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if strings.HasPrefix(q.Prompt, "Review") {
+			review = q.Prompt
+		}
+		return `{"ok":true,"report":"works"}`, nil
+	}
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Neon})
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(review, "1 file changed") || strings.Contains(review, "+T1") || !strings.Contains(review, "You approve Neon's work") {
+		t.Errorf("%q", review)
+	}
+}
+
+// Found by Neon: Opus must not hand a failed task down, and with a smaller
+// team nobody is told to give work to someone who is not there.
+func TestRolesInSmallerTeams(t *testing.T) {
+	r := setup(t)
+	if r.e.stronger(agent.Opus) != agent.Opus || r.e.stronger(agent.Neon) != agent.Opus {
+		t.Error("a failed task goes to a weaker model")
+	}
+	for _, c := range []struct {
+		off     []agent.Worker
+		who     agent.Worker
+		has     []string
+		without []string
+	}{
+		{[]agent.Worker{agent.Sonnet}, agent.Opus, []string{"smaller code to Helium", "the biggest code to Neon"}, []string{"Sonnet and Helium", "check each other"}},
+		{[]agent.Worker{agent.Neon}, agent.Opus, []string{"to Sonnet and Helium, who check each other"}, []string{"Neon checks", "to Neon"}},
+		{[]agent.Worker{agent.Helium}, agent.Sonnet, []string{"hand it to Neon"}, []string{"let Helium check"}},
+		{[]agent.Worker{agent.Sonnet, agent.Helium}, agent.Opus, []string{"the biggest code to Neon"}, []string{"Sonnet", "Helium, who"}},
+	} {
+		r.p.Config.Off = c.off
+		r.e.Reload()
+		rules := checking(r.e.config(), c.who)
+		for _, x := range c.has {
+			if !strings.Contains(rules, x) {
+				t.Errorf("without %v %s misses %q", c.off, c.who, x)
+			}
+		}
+		for _, x := range c.without {
+			if strings.Contains(rules, x) {
+				t.Errorf("without %v %s is told %q", c.off, c.who, x)
+			}
+		}
 	}
 }

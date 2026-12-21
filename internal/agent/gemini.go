@@ -42,6 +42,7 @@ type acpTool struct {
 	RawOut   json.RawMessage `json:"rawOutput"`
 	Content  json.RawMessage `json:"content"`
 	Msg      string          `json:"messageId"`
+	Used     int             `json:"used"` // length of the conversation
 	Meta     struct {
 		A struct {
 			Usage *acpUsage `json:"turnUsage"`
@@ -53,6 +54,8 @@ type acpUsage struct {
 	Input  int `json:"inputTokens"`
 	Output int `json:"outputTokens"`
 }
+
+func (u acpUsage) total() int { return u.Input + u.Output }
 
 var geminiKeys = []string{"CommandLine", "Path", "Url", "Query", "query", "AbsolutePath", "SearchPath"}
 
@@ -87,6 +90,8 @@ type acpConn struct {
 	text   strings.Builder
 	msg    string
 	tools  map[string]string
+	usage  acpUsage // the latest numbers, an interrupted turn has no final ones
+	used   int
 }
 
 func (c *acpConn) call(ctx context.Context, method string, params any, out any) error {
@@ -179,6 +184,12 @@ func (c *acpConn) update(u acpTool) {
 		t := Clean(ct.Text)
 		c.text.WriteString(t)
 		c.ev(Event{Type: EvText, Text: t})
+	case "agent_thought_chunk":
+		var ct struct {
+			Text string `json:"text"`
+		}
+		json.Unmarshal(u.Content, &ct)
+		c.ev(Event{Type: EvThink, Text: ct.Text})
 	case "tool_call", "tool_call_update":
 		if c.tools[u.ID] == "" {
 			c.tools[u.ID] = "running"
@@ -194,14 +205,18 @@ func (c *acpConn) update(u acpTool) {
 			c.ev(Event{Type: EvToolEnd, ToolID: u.ID, OK: ok, Detail: res})
 		}
 	case "usage_update":
+		if u.Used > 0 {
+			c.used = u.Used
+		}
 		if t := u.Meta.A.Usage; t != nil {
-			c.ev(Event{Type: EvTokens, Tokens: t.Input + t.Output})
+			c.usage = *t
+			c.ev(Event{Type: EvTokens, Tokens: t.total(), Wrote: t.Output})
 		}
 	}
 }
 
 func (g GeminiCLI) Run(ctx context.Context, r Request, ev OnEvent, perm OnPerm) (Result, error) {
-	p, err := start(ctx, r.Dir, g.bin(), "acp")
+	p, err := start(ctx, r.Dir, r.Temp, g.bin(), "acp")
 	if err != nil {
 		return Result{}, err
 	}
@@ -238,13 +253,17 @@ func (g GeminiCLI) Run(ctx context.Context, r Request, ev OnEvent, perm OnPerm) 
 		return Result{}, err
 	}
 	c.text.Reset()
+	c.ev(Event{Type: EvSession, Text: sid})
 	var res struct {
 		Stop  string   `json:"stopReason"`
 		Usage acpUsage `json:"usage"`
 	}
 	err = c.call(ctx, "session/prompt", map[string]any{"sessionId": sid,
 		"prompt": []any{map[string]any{"type": "text", "text": r.Prompt}}}, &res)
-	out := Result{Text: strings.TrimSpace(c.text.String()), Session: sid, Tokens: res.Usage.Input + res.Usage.Output}
+	if res.Usage.total() > 0 {
+		c.usage = res.Usage
+	}
+	out := Result{Text: strings.TrimSpace(c.text.String()), Session: sid, Tokens: c.usage.total(), Wrote: c.usage.Output, Context: c.used}
 	if err == nil && res.Stop != "end_turn" {
 		err = fmt.Errorf("Gemini stopped early: %s", res.Stop)
 	}

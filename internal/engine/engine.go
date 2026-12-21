@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -111,8 +112,11 @@ type Engine struct {
 	limits   map[agent.Kind]agent.Limits
 	speech   string               // a piece of the user's own text, the models answer in its language
 	used     map[agent.Worker]int // tokens used in this job
+	live     []*live
 	mergeMu  sync.Mutex
 	permMu   sync.Mutex // permission requests go one at a time
+	gate     sync.Mutex // held while the user decides whether the work goes on
+	budget   int        // tokens of this job after which the user is asked
 }
 
 func New(p *project.Project, agents map[agent.Kind]agent.Agent, emit func(any)) *Engine {
@@ -192,20 +196,27 @@ func (e *Engine) limitText() string {
 
 const nearLimit = 0.9
 
-// spending sums up how many tokens each member used in this job.
+// spending sums up how many tokens each member used in this job, by the
+// limit they come from.
 func (e *Engine) spending() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var out []string
-	for _, w := range agent.Workers {
-		if n := e.used[w]; n > 0 {
-			out = append(out, fmt.Sprintf("%s %dk", w.Label(), (n+999)/1000))
+	var parts []string
+	for _, k := range []agent.Kind{agent.Claude, agent.Gemini} {
+		var out []string
+		for _, w := range agent.Workers {
+			if n := e.used[w]; n > 0 && w.Kind() == k {
+				out = append(out, fmt.Sprintf("%s %dk", w.Label(), (n+999)/1000))
+			}
+		}
+		if len(out) > 0 {
+			parts = append(parts, "from the "+k.Label()+" limit: "+strings.Join(out, ", "))
 		}
 	}
-	if len(out) == 0 {
+	if len(parts) == 0 {
 		return ""
 	}
-	return "tokens used: " + strings.Join(out, ", ")
+	return "tokens used " + strings.Join(parts, " · ")
 }
 
 // signal wakes everyone waiting for a free agent. Call it with the lock held.
@@ -226,7 +237,7 @@ func (e *Engine) start(f func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	e.cancel, e.finished = cancel, done
-	e.used = map[agent.Worker]int{}
+	e.used, e.budget = map[agent.Worker]int{}, budgetStep
 	go func() {
 		err := f(ctx)
 		if ctx.Err() != nil {
@@ -408,22 +419,30 @@ type turn struct {
 	edit    bool
 	web     bool
 	brief   string // the task for someone who takes over without context
+	asked   int    // messages to colleagues sent during this task
 	confirm bool   // ask before every file change
 	// structured: the answer is JSON for the app, only the text around it is shown
 	structured bool
 }
 
-func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
+func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	kind := t.who.Kind()
 	i, err := e.acquire(ctx, t.who)
 	if err != nil {
 		return agent.Result{}, err
 	}
 	defer e.release(t.who, i)
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	watch := newGuard(ctx, stop)
+	me := &live{t.who, stop}
+	e.mu.Lock()
+	e.live = append(e.live, me)
+	e.mu.Unlock()
 	lane := fmt.Sprintf("%s-%d", t.who, i+1)
 	cfg := e.config()
 	req := agent.Request{Dir: t.dir, Prompt: t.prompt, Session: t.session, Edit: t.edit, Ask: t.confirm,
-		Web: t.web, Model: cfg.Team[t.who]}
+		Web: t.web, Model: cfg.Team[t.who], Temp: e.P.TempDir()}
 	if t.session == "" && t.brief != "" && !strings.HasPrefix(t.prompt, t.brief) {
 		req.Prompt = t.brief + "\n\nThe current folder already has a colleague's unfinished work, continue from it.\n\n" + t.prompt
 	}
@@ -468,6 +487,7 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 		waitMu.Lock()
 		defer waitMu.Unlock()
 		waiting += d
+		watch.ask(d)
 		st.Status = Working
 		if waiting > 0 {
 			st.Status = Waiting
@@ -476,6 +496,19 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 	}
 	res, err := e.Agents[kind].Run(ctx, req,
 		func(ev agent.Event) {
+			watch.event(ev)
+			switch ev.Type {
+			case agent.EvThink:
+				return
+			case agent.EvSession:
+				if t.chat { // stored at once, so that even a killed app can go on
+					e.mu.Lock()
+					e.mem.Chat[t.who] = ev.Text
+					e.saveMemory()
+					e.mu.Unlock()
+				}
+				return
+			}
 			if ev.Type == agent.EvLimits {
 				e.SetLimits(kind, *ev.Limits)
 				e.emit(LimitsMsg{kind, *ev.Limits})
@@ -495,11 +528,21 @@ func (e *Engine) run(ctx context.Context, t turn) (agent.Result, error) {
 		func(ctx context.Context, p agent.PermRequest) bool {
 			return e.permit(ctx, t, p, setWait)
 		})
-	e.spend(t, res.Tokens)
+	// off the list first, so that no urgent message comes too late to be seen
+	e.mu.Lock()
+	e.live = slices.DeleteFunc(e.live, func(x *live) bool { return x == me })
+	e.mu.Unlock()
+	var in interruptError
+	// agy reports a regular end even when it is being stopped
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+		errors.As(err, &in)
+	}
+	e.spend(t, res)
 	flush()
 	waitMu.Lock()
 	st.Status = Done
-	if err != nil {
+	if err != nil && !errors.As(err, &in) {
 		st.Status = Failed
 	}
 	e.emit(st)

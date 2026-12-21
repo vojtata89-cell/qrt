@@ -60,6 +60,8 @@ const (
 	EvToolEnd
 	EvTokens
 	EvLimits
+	EvSession // the conversation has begun, Text is its id
+	EvThink   // a piece of thinking, never shown
 )
 
 type Event struct {
@@ -71,6 +73,7 @@ type Event struct {
 	Sub    string // EvToolStart: specifics, such as the test command
 	OK     bool
 	Tokens int // EvTokens: tokens used in this turn
+	Wrote  int // EvTokens: how many of them the model wrote itself
 	Limits *Limits
 }
 
@@ -104,15 +107,18 @@ type Request struct {
 	Model   string
 	Effort  string // Claude only, Gemini has the level in its model name
 	Session string
-	Edit    bool // may change files
-	Ask     bool // ask before every file change
-	Web     bool // may search the web
+	Temp    string // folder for temporary files, the app cleans it
+	Edit    bool   // may change files
+	Ask     bool   // ask before every file change
+	Web     bool   // may search the web
 }
 
 type Result struct {
 	Text    string
 	Session string
 	Tokens  int
+	Wrote   int // tokens the model wrote, the rest it read
+	Context int // how long the whole conversation is now
 }
 
 type (
@@ -206,10 +212,13 @@ func (t *tail) String() string {
 	return strings.TrimSpace(Clean(string(t.b)))
 }
 
-func start(ctx context.Context, dir, bin string, args ...string) (*proc, error) {
+func start(ctx context.Context, dir, temp, bin string, args ...string) (*proc, error) {
 	p := &proc{cmd: exec.CommandContext(ctx, bin, args...), ended: make(chan struct{})}
 	p.cmd.Dir = dir
 	p.cmd.Env = childEnv()
+	if temp != "" {
+		p.cmd.Env = append(p.cmd.Env, "TMPDIR="+temp)
+	}
 	p.cmd.Stderr = &p.errBuf
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	p.cmd.Cancel = func() error { return syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM) }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -38,6 +39,8 @@ type (
 	}
 	editedMsg  struct{ err error }
 	stoppedMsg struct{}
+	// CloseMsg ends the app as /quit does, for example when the terminal window closes.
+	CloseMsg struct{}
 )
 
 type App struct {
@@ -62,7 +65,7 @@ type App struct {
 
 	dialogs  []*dialog
 	shownAt  time.Time
-	input    textinput.Model
+	input    textarea.Model
 	history  []string
 	histPos  int
 	suggest  int
@@ -77,7 +80,38 @@ type App struct {
 	flashAt  time.Time
 	status   bool // the overview of the plan is open
 	statusAt int
-	Notes    []string // shown after the start, such as a missing app
+	exe      time.Time // when this version was installed
+	oldTold  bool
+	next     *engine.SwitchMsg // where to go on once the job ends
+	Notes    []string          // shown after the start, such as a missing app
+}
+
+// maxInput is how many lines of the message being written are visible.
+const maxInput = 6
+
+// newMessage is the field for messages. Enter sends, alt+enter starts a new line.
+func newMessage() textarea.Model {
+	in := textarea.New()
+	st := textarea.DefaultDarkStyles()
+	for _, s := range []*textarea.StyleState{&st.Focused, &st.Blurred} {
+		s.Base, s.CursorLine, s.EndOfBuffer = lipgloss.NewStyle(), lipgloss.NewStyle(), lipgloss.NewStyle()
+		s.Text, s.Placeholder, s.Prompt = fg, dim, blue
+	}
+	st.Cursor.Color = lipgloss.Color("#6f98ee")
+	in.SetStyles(st)
+	in.ShowLineNumbers = false
+	in.SetPromptFunc(2, func(p textarea.PromptInfo) string {
+		if p.LineNumber == 0 {
+			return "› "
+		}
+		return "  "
+	})
+	in.DynamicHeight, in.MinHeight, in.MaxHeight = true, 1, maxInput
+	in.MaxContentHeight = 500
+	in.CharLimit = 0
+	in.KeyMap.InsertNewline.SetKeys("alt+enter", "shift+enter", "ctrl+j")
+	in.Focus()
+	return in
 }
 
 func newInput() textinput.Model {
@@ -93,10 +127,7 @@ func newInput() textinput.Model {
 
 // NewApp prepares the screen. start is a project folder or an empty text.
 func NewApp(agents map[agent.Kind]agent.Agent, emit func(any), start string) *App {
-	in := newInput()
-	in.Prompt = "› "
-	in.Focus()
-	return &App{agents: agents, emit: emit, start: start, input: in, now: time.Now(),
+	return &App{agents: agents, emit: emit, start: start, input: newMessage(), now: time.Now(), exe: exeTime(),
 		limits: map[agent.Kind]agent.Limits{}, models: map[agent.Kind][]string{}}
 }
 
@@ -112,7 +143,7 @@ func tick() tea.Cmd {
 
 func (a *App) Init() tea.Cmd {
 	a.startNotes()
-	cmds := []tea.Cmd{tick(), textinput.Blink, a.refreshLimits()}
+	cmds := []tea.Cmd{tick(), textarea.Blink, a.refreshLimits()}
 	for k, ag := range a.agents {
 		cmds = append(cmds, func() tea.Msg {
 			l, _ := ag.Models(context.Background())
@@ -145,6 +176,14 @@ func open(dir string) tea.Cmd {
 		p, err := project.Open(dir)
 		return openedMsg{p, err}
 	}
+}
+
+// nextDir is the folder a switch leads to, or nothing.
+func nextDir(s *engine.SwitchMsg) string {
+	if s == nil {
+		return ""
+	}
+	return s.Dir
 }
 
 func (a *App) note(format string, args ...any) {
@@ -249,8 +288,15 @@ func (a *App) apply(m any) tea.Cmd {
 	case engine.AgentMsg:
 		if m.Event.Type == agent.EvText {
 			a.feed.write(m.Lane, m.Who, m.To, m.Event.Text)
+			if l := a.lane(m.Lane); l != nil {
+				l.heard = time.Now()
+			}
 		} else if l := a.lane(m.Lane); l != nil {
 			l.event(m.Event)
+		}
+	case engine.QueueMsg:
+		for _, l := range a.lanes {
+			l.next = m.Next[l.Who]
 		}
 	case engine.LimitsMsg:
 		if a.e != nil {
@@ -288,14 +334,23 @@ func (a *App) apply(m any) tea.Cmd {
 	case engine.AllowMsg:
 		a.p.Config.Allow = append(a.p.Config.Allow, m.Commands...)
 		a.save()
+	case engine.SwitchMsg:
+		a.next = &m
 	case engine.JobDoneMsg:
 		a.paused = false
+		for _, l := range a.lanes {
+			l.next = ""
+		}
 		if errors.Is(m.Err, context.Canceled) {
 			a.note("stopped")
 		} else {
 			a.fail(m.Err)
 		}
 		a.setLanes()
+		if a.next != nil && m.Err == nil {
+			return tea.Batch(a.refreshLimits(), a.open(a.next.Dir))
+		}
+		a.next = nil
 		return a.refreshLimits()
 	}
 	return nil
@@ -306,9 +361,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.w, a.h = m.Width, m.Height
 		a.sel = selection{}
-		a.input.SetWidth(max(5, a.w-5))
+		a.input.SetWidth(max(5, a.w-3))
 	case tickMsg:
 		a.now = time.Time(m)
+		if t := exeTime(); !a.oldTold && !a.exe.IsZero() && t.After(a.exe) {
+			a.oldTold = true
+			a.note("a newer qrt was installed, this window still runs the old one. When the models finish, use /quit and start qrt again.")
+		}
 		if a.now.Sub(a.usageAt) > 5*time.Minute || (a.busy() && a.now.Sub(a.usageAt) > time.Minute) {
 			return a, tea.Batch(tick(), a.refreshLimits())
 		}
@@ -327,6 +386,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.models[m.kind] = m.list
 	case openedMsg:
 		if m.err != nil {
+			a.next = nil
 			a.fail(m.err)
 			break
 		}
@@ -353,6 +413,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.setLanes()
 		a.startNotes()
 		a.note("opened project %s", a.p.Name())
+		next := a.next
+		a.next = nil
+		if real, err := filepath.EvalSymlinks(nextDir(next)); err == nil && real == a.p.Dir {
+			if next.Execute {
+				a.try(a.e.Execute())
+			} else {
+				a.try(a.e.Plan(""))
+			}
+		} else if idea := a.e.Unfinished(); idea != "" {
+			a.note("planning was interrupted, /plan without an idea continues it: %s", cut(strings.Join(strings.Fields(idea), " "), 80))
+		}
 	case editedMsg:
 		a.fail(m.err)
 		if m.err == nil && a.p != nil {
@@ -364,17 +435,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case stoppedMsg:
 		return a, tea.Quit
+	case CloseMsg:
+		return a, a.quit()
 	case tea.PasteMsg:
-		in := &a.input
-		if len(a.dialogs) > 0 {
-			if !a.dialogs[0].typing {
-				return a, nil
-			}
-			in = &a.dialogs[0].input
-		}
 		m.Content = agent.Clean(m.Content)
 		var cmd tea.Cmd
-		*in, cmd = in.Update(m)
+		if len(a.dialogs) > 0 {
+			if d := a.dialogs[0]; d.typing {
+				d.input, cmd = d.input.Update(m)
+			}
+			return a, cmd
+		}
+		a.input, cmd = a.input.Update(m)
 		return a, cmd
 	case tea.MouseWheelMsg:
 		d := 3
@@ -420,6 +492,17 @@ func (a *App) scroll(d int) {
 		return
 	}
 	a.feed.scroll = max(0, a.feed.scroll+d)
+}
+
+// Shutdown stops the agents and stores their work after the screen has ended.
+func (a *App) Shutdown() {
+	if a.e == nil {
+		return
+	}
+	select {
+	case <-a.e.Stop():
+	case <-time.After(15 * time.Second):
+	}
 }
 
 func (a *App) quit() tea.Cmd {
@@ -527,6 +610,11 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 			a.suggest = (min(a.suggest, len(sug)-1) + d + len(sug)) % len(sug)
 			return nil
 		}
+		// inside a longer message the arrows move over its lines first
+		if li := a.input.LineInfo(); (d < 0 && a.input.Line()+li.RowOffset > 0) ||
+			(d > 0 && (a.input.Line() < a.input.LineCount()-1 || li.RowOffset < li.Height-1)) {
+			break
+		}
 		a.histPos = min(max(a.histPos+d, 0), len(a.history))
 		a.input.SetValue("")
 		if a.histPos < len(a.history) {
@@ -559,6 +647,27 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 	var cmd tea.Cmd
 	a.input, cmd = a.input.Update(k)
 	return cmd
+}
+
+func (a *App) inputView() []string {
+	var out []string
+	for _, l := range strings.Split(a.input.View(), "\n") {
+		out = append(out, fit(" "+l, a.w))
+	}
+	return out
+}
+
+// exeTime tells when the running program was installed.
+func exeTime() time.Time {
+	path, err := os.Executable()
+	if err != nil {
+		return time.Time{}
+	}
+	st, err := os.Stat(strings.TrimSuffix(path, " (deleted)"))
+	if err != nil {
+		return time.Time{}
+	}
+	return st.ModTime()
 }
 
 func home(path string) string {
@@ -718,8 +827,8 @@ func (a *App) render() []string {
 		if len(a.lanes) > 0 {
 			a.input.Placeholder = "message " + a.lanes[a.focus].Who.Label() + " · /plan idea · /help"
 		}
-		bottom = append(bottom, rule("", a.w), fit(" "+a.input.View(), a.w),
-			a.footer())
+		bottom = append(bottom, rule("", a.w))
+		bottom = append(append(bottom, a.inputView()...), a.footer())
 	}
 	mid := a.h - len(out) - len(bottom)
 	const feedMin = 3
