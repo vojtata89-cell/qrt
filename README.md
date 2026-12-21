@@ -45,10 +45,10 @@ The app itself is in English. The models answer in the language you write in.
 
 | Member | Job |
 |---|---|
-| Opus | the main planner: asks, plans, approves the work of Neon and adjusts it a little, checks the final result |
+| Opus | the main planner: asks, plans, does the most complex tasks, approves the work of Neon and adjusts it a little, checks the final result |
 | Neon | writes and checks the biggest code, deeper research |
-| Sonnet | with Helium: searching, smaller code, tests; checks Helium |
-| Helium | with Sonnet: web search and research, smaller code, tests; checks Sonnet |
+| Sonnet | medium code: features and fixes in a few files, finishing what others started, tests; checks Helium |
+| Helium | web search and research, searching in the project, small edits, running tests; checks Sonnet |
 
 When a task fails review twice, a stronger model takes over. When an app has less than 10% of its limit left, the other one gets the work. `/team opus neon` picks who works and `/team all` brings everyone back, `/model` changes the models, `/effort helium high` how much each one thinks, `/orchestrator` the lead.
 

@@ -384,8 +384,8 @@ func (a *App) model(args []string) bool {
 			a.fail(errors.New("the model list did not load, type the model by hand"))
 			return false
 		}
-		if w == agent.Opus {
-			list = opusFirst(list)
+		if w.Kind() == agent.Claude {
+			list = versionsFirst(w, list)
 		}
 		a.pick(w.Label()+": "+w.Duty(), "Default: "+agent.DefaultModels[w]+"\nNow: "+a.p.Config.Team[w], []engine.Question{{Options: options(list...)}},
 			func(r engine.Reply) tea.Cmd { a.model([]string{string(w), first(r, 0)}); return nil })
@@ -406,12 +406,13 @@ func (a *App) model(args []string) bool {
 	return true
 }
 
-// opusFirst puts the two Opus versions worth switching between on top. Claude
-// Code lists the newest one only under its alias, which qrt does not use.
-func opusFirst(list []string) []string {
-	out := []string{agent.DefaultModels[agent.Opus], "claude-opus-5-5"}
+// versionsFirst puts the current and the previous version of Opus or Sonnet on
+// top. Claude Code lists the newest one only under its alias, which qrt does
+// not use.
+func versionsFirst(w agent.Worker, list []string) []string {
+	out := []string{agent.DefaultModels[w], "claude-" + string(w) + "-5-5"}
 	for _, m := range list {
-		if m != "opus" && !slices.Contains(out, m) {
+		if m != string(w) && !slices.Contains(out, m) {
 			out = append(out, m)
 		}
 	}

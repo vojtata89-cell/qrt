@@ -736,7 +736,7 @@ func TestChainOfMessages(t *testing.T) {
 		step[q.Model]++
 		prompts = append(prompts, q.Model+"|"+q.Prompt)
 		switch q.Model {
-		case "sonnet":
+		case agent.DefaultModels[agent.Sonnet]:
 			if step[q.Model] == 1 {
 				return "I ask the lead.\n@opus: tests fail, what now?", nil
 			}
@@ -754,7 +754,7 @@ func TestChainOfMessages(t *testing.T) {
 	if err := r.wait(); err != nil {
 		t.Fatal(err)
 	}
-	if step["sonnet"] != 2 || step[agent.DefaultModels[agent.Opus]] != 2 || step["gemini-helium-high"] != 1 || step["gemini-4-neon-high"] != 0 {
+	if step[agent.DefaultModels[agent.Sonnet]] != 2 || step[agent.DefaultModels[agent.Opus]] != 2 || step["gemini-helium-high"] != 1 || step["gemini-4-neon-high"] != 0 {
 		t.Fatal(step)
 	}
 	all := strings.Join(prompts, "\n=====\n")
@@ -866,7 +866,7 @@ func TestNeonWritesBiggerCode(t *testing.T) {
 }
 
 // The roles the user chose: Opus plans and approves Neon, Neon writes the
-// biggest code, Sonnet and Helium work together and check each other.
+// biggest code, Sonnet medium code, Helium searches, and they check each other.
 func TestTeamRoles(t *testing.T) {
 	r := setup(t)
 	for w, x := range map[agent.Worker]string{agent.Opus: "approve it or ask for a small change", agent.Helium: "let Sonnet check it",
@@ -950,9 +950,11 @@ func TestRolesInSmallerTeams(t *testing.T) {
 		has     []string
 		without []string
 	}{
-		{[]agent.Worker{agent.Sonnet}, agent.Opus, []string{"smaller code to Helium", "the biggest code to Neon"}, []string{"Sonnet and Helium", "check each other"}},
-		{[]agent.Worker{agent.Neon}, agent.Opus, []string{"to Sonnet and Helium, who check each other"}, []string{"Neon checks", "to Neon"}},
-		{[]agent.Worker{agent.Helium}, agent.Sonnet, []string{"hand it to Neon"}, []string{"let Helium check"}},
+		{[]agent.Worker{agent.Sonnet}, agent.Opus, []string{"small edits to Helium", "medium and the biggest code to Neon"}, []string{"Sonnet and Helium", "check each other"}},
+		{[]agent.Worker{agent.Neon}, agent.Opus, []string{"medium code and finishing touches to Sonnet", "small edits to Helium", "Work of Sonnet and Helium comes checked"}, []string{"Neon checks", "to Neon"}},
+		{nil, agent.Helium, []string{"hand medium code to Sonnet", "hand it to Neon"}, []string{"Medium code is yours"}},
+		{[]agent.Worker{agent.Sonnet}, agent.Helium, []string{"hand it to Neon"}, []string{"to Sonnet"}},
+		{[]agent.Worker{agent.Helium}, agent.Sonnet, []string{"Medium code is yours", "hand it to Neon"}, []string{"let Helium check"}},
 		{[]agent.Worker{agent.Sonnet, agent.Helium}, agent.Opus, []string{"the biggest code to Neon"}, []string{"Sonnet", "Helium, who"}},
 	} {
 		r.p.Config.Off = c.off

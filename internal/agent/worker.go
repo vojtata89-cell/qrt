@@ -17,10 +17,11 @@ const (
 
 var Workers = []Worker{Opus, Neon, Sonnet, Helium}
 
-// DefaultModels are the default models of the team. Opus has an exact version,
-// so it is visible in its column and does not change with a Claude Code update.
+// DefaultModels are the default models of the team. Opus and Sonnet have an
+// exact version, so it is visible in the column and does not change with a
+// Claude Code update.
 var DefaultModels = map[Worker]string{
-	Opus: "claude-opus-5-6", Sonnet: "sonnet", Neon: "gemini-4-neon-high", Helium: "gemini-helium-high",
+	Opus: "claude-opus-5-6", Sonnet: "claude-sonnet-5-6", Neon: "gemini-4-neon-high", Helium: "gemini-helium-high",
 }
 
 func (w Worker) Kind() Kind {
@@ -46,17 +47,17 @@ func (w Worker) Label() string {
 func (w Worker) Duty() string {
 	switch w {
 	case Opus:
-		return "the main planner: plans, decides the approach, approves the work of Neon and adjusts it a little, checks the final result"
+		return "the main planner: plans, decides the approach, does the most complex tasks, approves the work of Neon and adjusts it a little, checks the final result"
 	case Neon:
 		return "writes and checks the biggest code: new features, larger changes, whole modules; deeper research"
 	case Sonnet:
-		return "works together with Helium: searching, smaller code, tests; checks the work of Helium"
+		return "writes medium code: well-defined features and fixes in a few files, finishing and connecting what others started, tests; checks the work of Helium"
 	}
-	return "works together with Sonnet: web search and research, smaller code, tests; checks the work of Sonnet"
+	return "web search and research, searching in the project, small code edits, running tests; checks the work of Sonnet"
 }
 
 // Reviewer returns who checks the member's work, always another model.
-// Sonnet and Helium are about as good and check each other, Opus approves
+// Sonnet and Helium check each other to save the stronger models, Opus approves
 // what Neon writes, and Neon checks the rare task of Opus.
 func (w Worker) Reviewer() Worker {
 	switch w {

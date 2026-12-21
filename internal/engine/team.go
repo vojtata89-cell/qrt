@@ -182,8 +182,13 @@ func checking(cfg project.Config, me agent.Worker) string {
 	pair := map[agent.Worker]agent.Worker{agent.Sonnet: agent.Helium, agent.Helium: agent.Sonnet}
 	if other, ok := pair[me]; ok && me != cfg.Lead {
 		if on(other) {
-			s += "- You and " + other.Label() + " are about as good and work together on searching and smaller code. When you finish such work, let " + other.Label() +
+			s += "- You and " + other.Label() + " check each other. When you finish your work, let " + other.Label() +
 				" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, and when " + other.Label() + " asked you for the work.\n"
+		}
+		if me == agent.Sonnet {
+			s += "- Medium code is yours: a well-defined feature or fix in a few files, and finishing what others started.\n"
+		} else if on(agent.Sonnet) {
+			s += "- Searching, research and small edits are yours, hand medium code to Sonnet.\n"
 		}
 		if on(agent.Neon) {
 			s += "- Bigger code is not for you, hand it to Neon.\n"
@@ -198,28 +203,29 @@ func checking(cfg project.Config, me agent.Worker) string {
 	// the lead hears only about those who are on the team
 	var parts []string
 	if on(agent.Neon) {
-		parts = append(parts, "the biggest code to Neon")
-	}
-	var small []string
-	for _, w := range []agent.Worker{agent.Sonnet, agent.Helium} {
-		if on(w) {
-			small = append(small, w.Label())
+		if on(agent.Sonnet) {
+			parts = append(parts, "the biggest code to Neon")
+		} else {
+			parts = append(parts, "medium and the biggest code to Neon")
 		}
 	}
-	switch len(small) {
-	case 2:
-		parts = append(parts, "searching and smaller code to Sonnet and Helium, who check each other")
-	case 1:
-		parts = append(parts, "searching and smaller code to "+small[0])
+	both := on(agent.Sonnet) && on(agent.Helium)
+	switch {
+	case both:
+		parts = append(parts, "medium code and finishing touches to Sonnet", "searching, research and small edits to Helium")
+	case on(agent.Sonnet):
+		parts = append(parts, "searching, small and medium code to Sonnet")
+	case on(agent.Helium):
+		parts = append(parts, "searching, research and small edits to Helium")
 	}
 	if len(parts) > 0 {
-		s += "- You plan and decide, and give the work away: " + strings.Join(parts, ", ") + ". Do not write it yourself unless the others would fail. A fix you see while checking is no exception when it takes more than one short edit: send it to whoever wrote the code.\n"
+		s += "- You plan and decide, and give the work away: " + strings.Join(parts, ", ") + ". Keep only the most complex parts, where the others would probably fail. A fix you see while checking is no exception when it takes more than one short edit: send it to whoever wrote the code.\n"
 	}
 	if on(agent.Neon) {
 		s += "- Reading code and diffs costs the most, so do not do it yourself. When something needs checking, such as changes before a commit or before publishing, or work someone brings, send it to Neon with what to look at. Neon checks it and you decide from its verdict, the summary of changes (git diff --stat) and what the authors report. Open code yourself only at the few places Neon marks as doubtful.\n" +
 			"- When Neon brings its own work, approve it or ask for a small change. Do not redo it and do not read all of it again.\n"
 	}
-	if len(small) == 2 {
+	if both {
 		s += "- Work of Sonnet and Helium comes checked by the other one, build on it.\n"
 	}
 	return s

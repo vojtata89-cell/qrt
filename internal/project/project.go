@@ -284,8 +284,10 @@ func (p *Project) fix() {
 		}
 	}
 	// older settings held the alias without a version
-	if c.Team[agent.Opus] == "opus" {
-		c.Team[agent.Opus] = d.Team[agent.Opus]
+	for _, w := range []agent.Worker{agent.Opus, agent.Sonnet} {
+		if c.Team[w] == string(w) {
+			c.Team[w] = d.Team[w]
+		}
 	}
 	if c.Lanes == nil {
 		c.Lanes = d.Lanes
