@@ -86,6 +86,12 @@ func (a *App) selEnd(m tea.Mouse) tea.Cmd {
 		return nil
 	}
 	a.selDrag(m)
+	if !a.sel.moved && len(a.dialogs) == 0 {
+		if file := a.pictureAt(m.X, m.Y); file != "" {
+			a.sel = selection{}
+			return a.show(file)
+		}
+	}
 	text := a.sel.text()
 	a.sel = selection{}
 	if text == "" {
@@ -98,7 +104,7 @@ func (a *App) selEnd(m tea.Mouse) tea.Cmd {
 func (s selection) text() string {
 	var out []string
 	for y, ln := range s.screen {
-		if from, to, ok := s.span(y, ansi.StringWidth(ln)); ok {
+		if from, to, ok := s.span(y, ansi.StringWidth(ln)); ok && !isPicture(ln) {
 			out = append(out, strings.TrimRight(ansi.Strip(ansi.Cut(ln, from, to)), " "))
 		}
 	}
@@ -111,7 +117,7 @@ func (s selection) highlight() []string {
 	for y, ln := range s.screen {
 		w := ansi.StringWidth(ln)
 		from, to, ok := s.span(y, w)
-		if !ok {
+		if !ok || isPicture(ln) {
 			out[y] = ln
 			continue
 		}
@@ -265,7 +271,7 @@ alt+enter, ctrl+j                 new line in the message
 ctrl+←/→                          jump over words
 esc                               close or clear
 ctrl+c                            quit
-Mouse: dragging marks text and copies it when you let go.
+Mouse: dragging marks text and copies it when you let go, a click enlarges a picture.
 `
 
 // footer shows as many hints as fit, the way out always.

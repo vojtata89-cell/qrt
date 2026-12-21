@@ -83,7 +83,9 @@ type App struct {
 	exe      time.Time // when this version was installed
 	oldTold  bool
 	next     *engine.SwitchMsg // where to go on once the job ends
-	Notes    []string          // shown after the start, such as a missing app
+	drawn    bool
+	sent     map[int]string // sizes of pictures the terminal already has
+	Notes    []string       // shown after the start, such as a missing app
 }
 
 // maxInput is how many lines of the message being written are visible.
@@ -196,7 +198,13 @@ func (a *App) fail(err error) {
 	}
 }
 
-func (a *App) addLog(m engine.LogMsg) { a.feed.log(m) }
+func (a *App) addLog(m engine.LogMsg) {
+	a.feed.log(m)
+	if a.e != nil {
+		e := a.feed.entries[len(a.feed.entries)-1]
+		e.pics = a.e.Pictures(e.text)
+	}
+}
 
 func (a *App) busy() bool { return a.e != nil && a.e.Busy() }
 
@@ -357,9 +365,24 @@ func (a *App) apply(m any) tea.Cmd {
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	m, cmd := a.update(msg)
+	if _, ok := msg.(tickMsg); ok {
+		a.drawn = true // the screen for the app is on by now, pictures belong to it
+	}
+	if _, ok := msg.(editedMsg); ok {
+		a.sent = nil
+	}
+	if s := a.sendPictures(); s != "" {
+		cmd = tea.Batch(cmd, tea.Raw(s))
+	}
+	return m, cmd
+}
+
+func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.w, a.h = m.Width, m.Height
+		a.feed.high = tileRoom(a.h)
 		a.sel = selection{}
 		a.input.SetWidth(max(5, a.w-3))
 	case tickMsg:
@@ -394,15 +417,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.p.Close()
 		}
 		a.p = m.p
+		a.sent = nil // numbers of pictures begin again in every project
 		a.e = engine.New(m.p, a.agents, a.emit)
 		a.e.Help = commandList(commands)
 		for k, l := range a.limits {
 			a.e.SetLimits(k, l)
 		}
 		a.lanes, a.focus, a.zoom = nil, 0, false
-		a.feed = feed{}
+		a.feed = feed{high: tileRoom(a.h)}
 		talk := a.e.Talk()
 		a.feed.restore(talk)
+		for _, e := range a.feed.entries {
+			e.pics = a.e.Pictures(e.text)
+		}
 		a.history = nil
 		for _, s := range talk {
 			if s.From == "You" && s.To != "team" {

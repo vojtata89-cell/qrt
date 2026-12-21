@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"qrt/internal/agent"
 	"qrt/internal/project"
@@ -337,7 +339,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	} else {
 		e.log("qrt", t.Agent.Label(), "%s", msg)
 	}
-	rounds, before := 0, ""
+	rounds, before, began, away := 0, "", time.Now(), e.elsewhere(t.Files)
 	var last *look // the previous review
 	for {
 		res, err := e.attempt(ctx, &work)
@@ -358,6 +360,9 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		committed = changed
 		// Without any change there is nothing to review and nothing a stronger
 		// model could fix, so the user decides.
+		if away && fresh(t.Files, began) {
+			changed = true // the results are outside the project, git does not see them
+		}
 		if why == "" && !changed && len(t.Files) > 0 {
 			why = work.who.Label() + " changed no files. " + res.Text
 		}
@@ -392,7 +397,7 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 		last = &look{w.Tip(), rv.Issues}
 		e.setTask(t.ID, "working", work.who)
 		now := w.Tree(ctx)
-		stale := now == before && e.stronger(work.who) == work.who // the fix fixed nothing and nobody stronger is left
+		stale := !away && now == before && e.stronger(work.who) == work.who // the fix fixed nothing and nobody stronger is left
 		before = now
 		if rounds%reviewRounds == 0 || stale {
 			opts := []Option{{optMore, "3 more rounds at most"}, {optAccept, "the task counts as done"}, {optSkip, "and the tasks that depend on it"}}
@@ -430,6 +435,38 @@ func (e *Engine) task(ctx context.Context, pl project.Plan, t project.Task, bran
 	landed = true
 	e.log("qrt", "", "%s is done and in the project", t.ID)
 	return nil
+}
+
+// elsewhere says that all files of a task are outside the project, such as
+// drafts and pictures.
+func (e *Engine) elsewhere(files []string) bool {
+	for _, f := range files {
+		if !filepath.IsAbs(f) {
+			return false
+		}
+		if rel, err := filepath.Rel(e.P.Dir, f); err == nil && filepath.IsLocal(rel) {
+			return false
+		}
+	}
+	return len(files) > 0
+}
+
+// fresh says whether anything in the files or folders changed since then.
+func fresh(files []string, since time.Time) bool {
+	found := false
+	for _, f := range files {
+		filepath.WalkDir(f, func(_ string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if i, err := d.Info(); err == nil && !d.IsDir() && !i.ModTime().Before(since.Truncate(time.Second)) {
+				found = true
+				return filepath.SkipAll
+			}
+			return nil
+		})
+	}
+	return found
 }
 
 // obstacle lets the user decide about a task that cannot be done. It returns

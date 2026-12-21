@@ -552,6 +552,7 @@ Rules:
 - Put the biggest work first. A small task may run beside it, but nothing waits for a small task it does not really need. A task depends on another one only when it needs its result.
 - Tasks that do not depend on each other must not change the same files, so write every file a task will change into files, also tests and documents. Put the shared base into the first task.
 - Every task must make sense on its own, the agent sees only the summary and its own task.
+- When the user wants to see proposals, the task ends by sending the pictures into the conversation with @image lines, and the user chooses before anything in the project changes.
 - Do not add anything beyond the request. Write what stayed unclear into the summary as an assumption.
 - Available roles:
 %s

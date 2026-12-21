@@ -25,7 +25,7 @@ var commands = []command{
 	{"/plan", "/plan idea", "the agents ask questions and write a plan, without an idea it continues an interrupted one"},
 	{"/execute", "/execute", "carries out the plan"},
 	{"/status", "/status", "tasks of the plan and spent tokens"},
-	{"/images", "/images [number]", "opens the pictures from the models side by side in the browser"},
+	{"/images", "/images [number]", "opens the pictures from the models big, side by side in the browser"},
 	{"/pause", "/pause", "finishes running steps and waits"},
 	{"/resume", "/resume", "continues after a pause"},
 	{"/stop", "/stop", "stops the agents"},
@@ -157,12 +157,7 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 			return nil, false
 		}
 		a.note("opening %s", path)
-		return func() tea.Msg {
-			if err := openFile(path); err != nil {
-				return engine.LogMsg{From: "qrt", Text: "could not open the pictures: " + err.Error(), Bad: true}
-			}
-			return nil
-		}, true
+		return a.show(path), true
 	case "/pause":
 		a.pause()
 	case "/resume":
@@ -177,7 +172,7 @@ func (a *App) submit(text string) (tea.Cmd, bool) {
 			return nil, false
 		}
 		a.e.ForgetChat()
-		a.feed = feed{}
+		a.feed = feed{high: tileRoom(a.h)}
 		a.lanes = nil
 		a.setLanes()
 		a.note("new conversation")

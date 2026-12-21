@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"qrt/internal/agent"
+	"qrt/internal/project"
 )
 
 func picture(t *testing.T) string {
@@ -73,5 +74,38 @@ func TestImages(t *testing.T) {
 	}
 	if !strings.Contains(talk, "[image 2: light, file "+f+"]") || strings.Contains(talk, "@image") {
 		t.Error(talk)
+	}
+}
+
+// Drafts made outside the project are a result too, git just does not see them.
+func TestTaskOutsideProject(t *testing.T) {
+	r := setup(t)
+	drafts := filepath.Join(r.p.CacheDir(), "drafts")
+	make := true
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if q.Edit && make {
+			os.MkdirAll(drafts, 0o700)
+			put(drafts, "a.png", picture(t))
+			return "done\n@image: " + drafts + "/a.png · draft", nil
+		}
+		return `{"ok":true,"issues":[],"report":"fine"}`, nil
+	}
+	r.g.f = r.c.f
+	r.answer = func(*Dialog) Reply { return pick(optSkip) }
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet, Files: []string{drafts + "/"}})
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err, r.titles)
+	}
+	if p := r.e.Pictures(picturesHead + "\n- 1 draft"); len(p) != 1 || p[0].W != 4 || p[0].PNG == "" {
+		t.Errorf("%+v", p)
+	}
+	// nothing made there is still an obstacle
+	make = false
+	os.RemoveAll(drafts)
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet, Files: []string{drafts + "/"}})
+	r.e.Execute()
+	if r.wait() == nil {
+		t.Error("a task without any result passed")
 	}
 }

@@ -56,7 +56,7 @@ Work runs at the same time where it can. Opus decides in the plan what does not 
 
 ### Pictures
 
-Ask for proposals, for example `@opus show me 3 proposals of a new menu`. The models send pictures, the app numbers and keeps them (the last 100 of each project), `/images` opens them side by side in the browser and `/images 2` a single one. Then write which number you like. Taking and looking at pictures costs tokens, so they do it only when you want to see something.
+Ask for proposals, for example `@opus show me 3 proposals of a new menu`. The models send pictures, which appear right in the updates in kitty and Ghostty, a click enlarges one. The app numbers and keeps them (the last 100 of each project), `/images` opens them side by side in the browser and `/images 2` a single one. In other terminals only this way works. Then write which number you like. Taking and looking at pictures costs tokens, so they do it only when you want to see something.
 
 ### How they talk to each other
 

@@ -23,7 +23,10 @@ type entry struct {
 	lane     string // which column is still writing it
 	bad      bool
 	width    int
+	high     int
 	lines    []string
+	pics     []engine.Picture
+	spots    []spot // where the pictures are in lines
 }
 
 // feed is the conversation shared by all models.
@@ -33,6 +36,8 @@ type feed struct {
 	total   int // height at the last drawing
 	width   int
 	mark    *entry // chosen for copying with the keyboard
+	high    int    // the biggest height of a picture
+	hits    []spot // pictures on the screen, lines counted from the first message line
 }
 
 const maxEntries = 400
@@ -179,12 +184,15 @@ func styleInline(s string, cur *rune, base lipgloss.Style) string {
 	}
 }
 
-func (e *entry) render(w int) []string {
-	if e.lines != nil && e.width == w {
+func (e *entry) render(w, high int) []string {
+	if e.lines != nil && e.width == w && (e.high == high || len(e.pics) == 0) {
 		return e.lines
 	}
 	text := strings.TrimSpace(fileLink.ReplaceAllString(e.text, "$1"))
-	e.width, e.lines = w, []string{}
+	e.width, e.high, e.lines, e.spots = w, high, []string{}, nil
+	if len(e.pics) > 0 && graphics {
+		text = "pictures · click one to enlarge it, /images opens all of them"
+	}
 	if text == "" {
 		return e.lines
 	}
@@ -225,6 +233,7 @@ func (e *entry) render(w int) []string {
 			head = pad
 		}
 	}
+	e.drawPictures(w, len(pad), high)
 	return e.lines
 }
 
@@ -232,11 +241,20 @@ func (f *feed) view(w, h int) []string {
 	var all []string
 	body := h - 1
 	from, to := -1, 0 // lines of the marked message
+	f.hits = f.hits[:0]
 	for _, e := range f.entries {
-		ls := e.render(w)
+		ls := e.render(w, f.high)
+		for _, s := range e.spots {
+			s.y += len(all)
+			f.hits = append(f.hits, s)
+		}
 		if e == f.mark {
 			from, to = len(all), len(all)+len(ls)
 			for _, l := range ls {
+				if isPicture(l) {
+					all = append(all, l)
+					continue
+				}
 				all = append(all, picked.Render(ansi.Strip(l)))
 			}
 			continue
@@ -260,6 +278,9 @@ func (f *feed) view(w, h int) []string {
 		title += warn.Render(fmt.Sprintf(" · ↓ %d newer lines", f.scroll))
 	}
 	end := len(all) - f.scroll
+	for i := range f.hits {
+		f.hits[i].y -= max(0, end-body)
+	}
 	out := append([]string{rule(title, w)}, all[max(0, end-body):end]...)
 	for len(out) < h {
 		out = append(out, strings.Repeat(" ", w))

@@ -1,8 +1,11 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -365,6 +368,65 @@ func TestImagesCommand(t *testing.T) {
 	}
 }
 
+// Pictures stand side by side in the updates, the terminal gets each once for
+// every size, and a click opens the right one.
+func TestPicturesInUpdates(t *testing.T) {
+	old, oldOpen := graphics, openFile
+	defer func() { graphics, openFile = old, oldOpen }()
+	graphics = true
+	opened := ""
+	openFile = func(p string) error { opened = filepath.Base(p); return nil }
+	a := app(t)
+	a.Update(tea.WindowSizeMsg{Width: 190, Height: 50})
+	dir := a.p.StatePath("images")
+	os.MkdirAll(dir, 0o700)
+	var b bytes.Buffer
+	png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 192, 108)))
+	index := ""
+	for i := 1; i <= 4; i++ {
+		os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.png", i)), b.Bytes(), 0o600)
+		index += fmt.Sprintf(`,{"n":%d,"from":"Opus","caption":"look %d","file":"%d.png"}`, i, i, i)
+	}
+	os.WriteFile(filepath.Join(dir, "images.json"), []byte("["+index[1:]+"]"), 0o600)
+	a.apply(engine.LogMsg{From: "Opus", To: "You", Text: "pictures, /images shows them side by side:\n- 1 look 1\n- 2 look 2\n- 3 look 3\n- 4 look 4"})
+	if a.sendPictures() != "" {
+		t.Error("pictures went out before the screen was on")
+	}
+	a.Update(tickMsg(time.Now()))
+	if len(a.sent) != 4 || a.sendPictures() != "" {
+		t.Errorf("sent %v", a.sent)
+	}
+	exact(t, a, "pictures")
+	a.View()
+	row, last := -1, 0
+	for y, l := range a.screen {
+		if isPicture(l) {
+			row, last = y, last+1
+		}
+	}
+	if x, y := find(t, a, "4 look 4"); y != row+1 || a.pictureAt(x, row) == "" || last < 5 {
+		t.Fatalf("captions on %d, pictures end on %d, %d lines", y, row, last)
+	} else {
+		a.Update(tea.MouseClickMsg{X: x + 3, Y: row, Button: tea.MouseLeft})
+		if _, cmd := a.Update(tea.MouseReleaseMsg{X: x + 3, Y: row, Button: tea.MouseLeft}); cmd != nil {
+			cmd()
+		}
+		if opened != "4.png" {
+			t.Errorf("a click opened %q", opened)
+		}
+	}
+	a.Update(tea.WindowSizeMsg{Width: 100, Height: 50})
+	exact(t, a, "narrow pictures")
+	if s := a.sent[1]; s != "c=64,r=18" {
+		t.Errorf("size after the change is %s", s)
+	}
+	graphics = false
+	a.Update(tea.WindowSizeMsg{Width: 101, Height: 50})
+	if s := screen(a); strings.Contains(s, "\U0010EEEE") || !strings.Contains(s, "- 4 look 4") {
+		t.Error("a terminal without pictures does not list them")
+	}
+}
+
 // find returns where a text is on the screen.
 func find(t *testing.T, a *App, s string) (x, y int) {
 	t.Helper()
@@ -520,7 +582,7 @@ func TestKeyboardNavigation(t *testing.T) {
 
 func TestNestedListIndent(t *testing.T) {
 	e := &entry{from: "Opus", text: "- list\n  - " + strings.Repeat("word ", 30)}
-	ls := e.render(80)
+	ls := e.render(80, 20)
 	if len(ls) < 3 || !strings.HasPrefix(ansi.Strip(ls[2]), strings.Repeat(" ", feedText+4)+"word") {
 		t.Errorf("%q", ls)
 	}

@@ -1,10 +1,15 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"net/http"
 	"os"
@@ -37,7 +42,7 @@ var ImageRE = regexp.MustCompile(`(?mi)^[ \t>*-]*@image:?\*{0,2}:?[ \t]*(.+)$\n?
 const imageHow = "You can show the user pictures, for example proposals of a new look, a screen or a skin, when they want to see something. End your answer with one line for each, at most 8:\n" +
 	"@image: path/to/picture.png · short name and what is special about it\n" +
 	"PNG, JPEG, GIF or WebP from the project or from $TMPDIR. For a design write a small HTML page in $TMPDIR and take its picture with a headless browser under its own profile (firefox --headless --no-remote --profile DIR --window-size 1280,800 --screenshot OUT.png file://PAGE), or use what the project itself draws. Look at the picture before you send it. " +
-	"When the user wants proposals, send 2 to 4 that really differ, in the same size, and ask which one they like. Do not change the project before they choose. The app numbers the pictures, the user then says for example \"number 2\", and you find the file of that number in the conversation."
+	"When the user wants proposals, send 2 to 4 that really differ, in the same size, and ask which one they like. Do not change the project before they choose. The app shows the pictures right in the conversation, keeps them and numbers them, so they need no folder of their own; the user then says for example \"number 2\", and you find the file of that number in the conversation."
 
 var imageTypes = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
 
@@ -49,6 +54,73 @@ func (e *Engine) images() []Image {
 		json.Unmarshal(b, &l)
 	}
 	return l
+}
+
+// picturesHead begins the message that brings pictures.
+const picturesHead = "pictures, /images shows them side by side:"
+
+var pictureRE = regexp.MustCompile(`(?m)^- (\d+) `)
+
+// Picture is an image ready to be drawn in the terminal.
+type Picture struct {
+	N       int
+	Caption string
+	File    string // what was sent
+	PNG     string // the same for the terminal, empty when it cannot be drawn
+	W, H    int
+}
+
+// Pictures finds the images a message in the updates brought.
+func (e *Engine) Pictures(text string) []Picture {
+	if !strings.HasPrefix(text, picturesHead) {
+		return nil
+	}
+	e.imageMu.Lock()
+	defer e.imageMu.Unlock()
+	l := e.images()
+	var out []Picture
+	for _, m := range pictureRE.FindAllStringSubmatch(text, -1) {
+		for _, im := range l {
+			if strconv.Itoa(im.N) == m[1] {
+				p := Picture{N: im.N, Caption: im.Caption, File: filepath.Join(e.imageDir(), filepath.Base(im.File))}
+				p.PNG, p.W, p.H = drawable(p.File)
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// drawable returns a PNG with the picture, the only format terminals read.
+func drawable(file string) (string, int, int) {
+	f, err := os.Open(file)
+	if err != nil {
+		return "", 0, 0
+	}
+	defer f.Close()
+	c, kind, err := image.DecodeConfig(f)
+	if err != nil || c.Width < 1 || c.Height < 1 || c.Width*c.Height > 50_000_000 {
+		return "", 0, 0
+	}
+	if kind == "png" {
+		return file, c.Width, c.Height
+	}
+	out := file + ".png"
+	if _, err := os.Stat(out); err == nil {
+		return out, c.Width, c.Height
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", 0, 0
+	}
+	m, _, err := image.Decode(f)
+	if err != nil {
+		return "", 0, 0
+	}
+	var b bytes.Buffer
+	if png.Encode(&b, m) != nil || os.WriteFile(out, b.Bytes(), 0o600) != nil {
+		return "", 0, 0
+	}
+	return out, c.Width, c.Height
 }
 
 // takeImages stores the pictures of an answer, because temporary files and
@@ -71,7 +143,7 @@ func (e *Engine) takeImages(t turn, text string) string {
 		return fmt.Sprintf("[image %d: %s, file %s]\n", im.N, im.Caption, filepath.Join(e.imageDir(), im.File))
 	})
 	if len(sent) > 0 {
-		e.log(t.who.Label(), "You", "pictures, /images shows them side by side:\n- %s", strings.Join(sent, "\n- "))
+		e.log(t.who.Label(), "You", "%s\n- %s", picturesHead, strings.Join(sent, "\n- "))
 	}
 	return text
 }
@@ -87,7 +159,7 @@ func (e *Engine) keepImage(t turn, file, caption string) (Image, error) {
 		return Image{}, errors.New("the file does not exist")
 	}
 	allowed := false
-	for _, d := range []string{t.dir, e.P.Dir, e.P.TempDir()} {
+	for _, d := range []string{t.dir, e.P.Dir, e.P.CacheDir()} {
 		if d, err := filepath.EvalSymlinks(d); err == nil {
 			rel, err := filepath.Rel(d, real)
 			allowed = allowed || (err == nil && filepath.IsLocal(rel))
@@ -136,7 +208,11 @@ func (e *Engine) keepImage(t turn, file, caption string) (Image, error) {
 	}
 	l = append(l, im)
 	for len(l) > allImages {
-		os.Remove(filepath.Join(e.imageDir(), filepath.Base(l[0].File)))
+		old := filepath.Join(e.imageDir(), filepath.Base(l[0].File))
+		os.Remove(old)
+		if filepath.Ext(old) != ".png" {
+			os.Remove(old + ".png")
+		}
 		l = l[1:]
 	}
 	j, err := json.Marshal(l)
