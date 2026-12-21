@@ -259,6 +259,24 @@ func TestOldEffort(t *testing.T) {
 	}
 }
 
+// Projects saved with the alias move to the exact version, a model the user
+// picked stays.
+func TestOldOpusAlias(t *testing.T) {
+	for saved, want := range map[string]string{"opus": agent.DefaultModels[agent.Opus], "claude-opus-5-5": "claude-opus-5-5"} {
+		p := env(t)
+		write(t, filepath.Dir(p.configPath()), filepath.Base(p.configPath()), `{"team":{"opus":"`+saved+`","sonnet":"sonnet"}}`)
+		p.Close()
+		q, err := Open(p.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.Config.Team[agent.Opus] != want || q.Config.Team[agent.Sonnet] != "sonnet" {
+			t.Errorf("%s: %+v", saved, q.Config.Team)
+		}
+		q.Close()
+	}
+}
+
 // The chosen permissions apply to projects opened for the first time, never
 // to those that have their own.
 func TestDefaultPermissions(t *testing.T) {

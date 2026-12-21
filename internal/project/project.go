@@ -283,6 +283,10 @@ func (p *Project) fix() {
 			c.Team[w] = m
 		}
 	}
+	// older settings held the alias without a version
+	if c.Team[agent.Opus] == "opus" {
+		c.Team[agent.Opus] = d.Team[agent.Opus]
+	}
 	if c.Lanes == nil {
 		c.Lanes = d.Lanes
 	}

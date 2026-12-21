@@ -297,7 +297,7 @@ func TestEffortPerModel(t *testing.T) {
 	if c.Efforts[agent.Opus] != "max" || c.Efforts[agent.Sonnet] != "" || c.Team[agent.Helium] != "gemini-helium-medium" {
 		t.Fatalf("%+v", c)
 	}
-	if !strings.Contains(screen(a), "opus · max") {
+	if !strings.Contains(screen(a), agent.DefaultModels[agent.Opus]+" · max") {
 		t.Error("the column does not show the level")
 	}
 	// a level the model does not have

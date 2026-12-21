@@ -17,9 +17,10 @@ const (
 
 var Workers = []Worker{Opus, Neon, Sonnet, Helium}
 
-// DefaultModels are the default models of the team.
+// DefaultModels are the default models of the team. Opus has an exact version,
+// so it is visible in its column and does not change with a Claude Code update.
 var DefaultModels = map[Worker]string{
-	Opus: "opus", Sonnet: "sonnet", Neon: "gemini-4-neon-high", Helium: "gemini-helium-high",
+	Opus: "claude-opus-5-6", Sonnet: "sonnet", Neon: "gemini-4-neon-high", Helium: "gemini-helium-high",
 }
 
 func (w Worker) Kind() Kind {

@@ -469,7 +469,7 @@ func TestEscalationAndFixes(t *testing.T) {
 			put(q.Dir, name, q.Model)
 			return "ok", nil
 		case strings.HasPrefix(q.Prompt, "All tasks"):
-			if q.Model != "opus" {
+			if q.Model != agent.DefaultModels[agent.Opus] {
 				t.Error("the final check is done by " + q.Model)
 			}
 			if finals++; finals == 1 {
@@ -741,7 +741,7 @@ func TestChainOfMessages(t *testing.T) {
 				return "I ask the lead.\n@opus: tests fail, what now?", nil
 			}
 			return "done as agreed", nil
-		case "opus":
+		case agent.DefaultModels[agent.Opus]:
 			if step[q.Model] == 1 {
 				return "Let me check.\n@helium: look it up\n@sonnet: wait a moment", nil
 			}
@@ -754,7 +754,7 @@ func TestChainOfMessages(t *testing.T) {
 	if err := r.wait(); err != nil {
 		t.Fatal(err)
 	}
-	if step["sonnet"] != 2 || step["opus"] != 2 || step["gemini-helium-high"] != 1 || step["gemini-4-neon-high"] != 0 {
+	if step["sonnet"] != 2 || step[agent.DefaultModels[agent.Opus]] != 2 || step["gemini-helium-high"] != 1 || step["gemini-4-neon-high"] != 0 {
 		t.Fatal(step)
 	}
 	all := strings.Join(prompts, "\n=====\n")
