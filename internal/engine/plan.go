@@ -309,7 +309,7 @@ func (p *planner) research(ctx context.Context, who agent.Worker, prompt string)
 		defer p.wg.Done()
 		// Every research starts a new conversation. While the user answers, the
 		// app of the model forgets the old one and all of it would be paid again.
-		r, _, err := runJSON(ctx, p.e, turn{who: who, web: true, task: "Research for " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(), recall: first,
+		r, _, err := runJSON(ctx, p.e, turn{who: who, web: true, explore: true, task: "Research for " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(), recall: first,
 			with:   p.lead.Label() + " leads the planning and asks the user questions. You report to " + p.lead.Label() + ", who compares your view with their own.",
 			prompt: prompt}, validHelper)
 		out <- helperOut{who, r, err}
@@ -450,7 +450,7 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 		// the helper says how it understands things now and the lead compares both views
 		h := p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+"\n\nAll answers so far, the newest are last:\n"+p.transcript.String()+
 			"\nWhat you already found, do not verify or repeat it:\n"+p.last.text()+
-			"\nWork out what the user wants again, with the newest answers. Search only for what newly follows from them. "+cheap+" Do not change anything. "+p.e.commands()+"\n"+helperShape)
+			"\nWork out what the user wants again, with the newest answers. Search only for what newly follows from them, often that is nothing and you answer from what is known. Do not open general documents such as the readme again, the findings and notes have what matters. "+cheap+" Do not change anything. "+p.e.commands()+"\n"+helperShape)
 		if err := p.take(ctx, h); err != nil {
 			return "", err
 		}
@@ -534,7 +534,7 @@ Rules:
 		return pl, nil
 	}
 	critic := e.reviewer(p.lead)
-	c, _, err := runJSON(ctx, e, turn{who: critic, task: "Reviewing the plan of " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(),
+	c, _, err := runJSON(ctx, e, turn{who: critic, explore: true, task: "Reviewing the plan of " + p.lead.Label(), dir: p.helpDir, to: p.lead.Label(),
 		with: p.lead.Label() + " wrote the plan and gets your comments.",
 		prompt: "Check your colleague's plan against what the user wanted. Look only for real problems: missing things, extra things, wrong dependencies, tasks changing the same files, unrealistic steps. The plan comes from research that is already paid for, so do not repeat it: judge the plan by its text and look into the project only where a mistake would break it. For that, " + narrowCheck + " Do not change anything.\n\n" +
 			"Idea:\n" + p.idea + "\n\nThe user's answers:\n" + p.transcript.String() + "\nPlan:\n" + pl.Markdown() +

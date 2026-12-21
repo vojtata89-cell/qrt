@@ -74,7 +74,7 @@ When a task fails review twice, a stronger model takes over. When an app has les
 
 ### Saving the limit
 
-- Whoever changes files leaves short notes: which file and function, what it does now, how to check it. Colleagues get them, and so does the same model in a new conversation, instead of reading the code again. When the file changes later, the note is marked as old.
+- Whoever changes files leaves short notes: which file and function, what it does now, how to check it. Research during planning leaves them too. Colleagues get them, and so does the same model in a new conversation, instead of reading the code again. When the file changes later, the note is marked as old.
 - The models are told to start from those places and to search with grep instead of reading whole files, and to hand over big work in parts.
 - A conversation longer than 200k tokens, or 60k after an hour of silence, is replaced by a new one. The model gets a summary of what was said, so it does not pay for the whole history with every step.
 - Gemini forgets a loaded conversation within minutes, so one over 100k tokens is replaced after 2 minutes of silence, and every research during planning starts a new one.

@@ -420,6 +420,7 @@ type turn struct {
 	session string
 	files   []string // files the work is about, notes about them come first
 	edit    bool
+	explore bool // looks around for others and leaves notes
 	web     bool
 	brief   string // the task for someone who takes over without context
 	asked   int    // messages to colleagues sent during this task
@@ -477,7 +478,7 @@ func (e *Engine) runOnce(ctx context.Context, t turn) (agent.Result, error) {
 	// With a structured answer only the sentences around the JSON are shown.
 	var msg strings.Builder
 	flush := func() {
-		text := beforeJSON(msg.String())
+		text := strings.TrimSpace(NoteRE.ReplaceAllString(beforeJSON(msg.String())+"\n", ""))
 		msg.Reset()
 		if text != "" {
 			e.emit(AgentMsg{lane, t.who, t.to, agent.Event{Type: agent.EvText, Text: "\n"}})

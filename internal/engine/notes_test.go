@@ -221,3 +221,66 @@ func TestStepsFollowPermissions(t *testing.T) {
 		}
 	}
 }
+
+// Every research starts a new conversation, so the next one, the critic of the
+// plan and whoever does the work must know what the earlier ones found.
+func TestResearchLeavesNotes(t *testing.T) {
+	r := setup(t)
+	put(r.p.Dir, "game.go", "v1")
+	if err := r.p.CommitAll(context.Background(), "game"); err != nil {
+		t.Fatal(err)
+	}
+	const note = "game.go · chase() · starts when the player moves [Helium"
+	lead := 0
+	r.c.f = func(_ context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		switch {
+		case strings.HasPrefix(q.Prompt, "Write the plan"):
+			return `{"title":"N","summary":"s","tasks":[{"id":"T1","title":"a","agent":"neon","files":["T1.txt"],"body":"b"}]}`, nil
+		case strings.HasPrefix(q.Prompt, "You help the user"), strings.HasPrefix(q.Prompt, "The user's answers"):
+			if lead++; lead > 2 {
+				return `{"understanding":"u","questions":[],"clear":true}`, nil
+			}
+			return `{"understanding":"u","questions":[{"text":"which colour?"}]}`, nil
+		}
+		return worker(nil, q, p)
+	}
+	r.g.f = func(ctx context.Context, q agent.Request, p agent.OnPerm) (string, error) {
+		if q.Edit {
+			return worker(ctx, q, p)
+		}
+		return "I found the chase.\n@note: game.go · chase() · starts when the player moves\n" +
+			`{"ok":true,"understanding":"g","findings":["f"]}`, nil
+	}
+	r.answer = func(d *Dialog) Reply {
+		if d.Planning {
+			return pick("blue")
+		}
+		return pick("Keep it for later")
+	}
+	r.e.Plan("paint it")
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	for i, q := range r.g.calls {
+		if !strings.Contains(q.Prompt, "before the JSON leave notes") {
+			t.Errorf("call %d was not asked for notes", i)
+		}
+		if i > 0 && !strings.Contains(q.Prompt, note) {
+			t.Errorf("call %d does not know what the first one found: %s", i, q.Prompt)
+		}
+	}
+	if n := len(r.g.calls); n < 3 || !strings.HasPrefix(r.g.calls[n-1].Prompt, "Check your colleague's plan") {
+		t.Fatal("no critic", n)
+	}
+	// the app was closed in between, the notes are for the work too
+	r.g.calls = nil
+	r.answer = func(*Dialog) Reply { return pick("Close") }
+	r.e = New(r.p, r.e.Agents, r.e.emit)
+	r.e.Execute()
+	if err := r.wait(); err != nil {
+		t.Fatal(err)
+	}
+	if q := r.g.calls[0]; !q.Edit || !strings.Contains(q.Prompt, "game.go · chase() · starts when the player moves [") || strings.Contains(q.Prompt, "(old:") {
+		t.Errorf("the task does not know it: %s", q.Prompt)
+	}
+}

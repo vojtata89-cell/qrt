@@ -44,6 +44,11 @@ const noteHow = "When you changed files, or found out where something important 
 	"@note: path/to/file · function or part · what it does now and how to check it\n" +
 	"Name functions, not line numbers, those move. The app hides these lines from the user and gives them to colleagues, and to you when you start a new conversation. They replace reading the code again, so write what the next one will need."
 
+// noteFound is for those who only look around and answer with JSON.
+const noteFound = "Whoever plans, checks and does the work after you starts without your conversation. So before the JSON leave notes about the places you found that matter for this, one line for each, at most 10:\n" +
+	"@note: path/to/file · function or part · what is there and what it depends on\n" +
+	"Name functions, not line numbers. The app hides these lines and hands them to colleagues. Places that already have a note and are not marked as old do not need to be opened or noted again."
+
 // reading keeps the biggest expense down.
 const reading = "Reading is what costs the most. Start from the places and notes you were given, find the rest with grep and open only the lines around it. Read a whole file only when you rewrite most of it."
 

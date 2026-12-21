@@ -135,6 +135,8 @@ func (e *Engine) where(t turn) string {
 	}
 	if t.edit {
 		b.WriteString("\n" + noteHow)
+	} else if t.explore {
+		b.WriteString("\n" + noteFound)
 	}
 	return b.String()
 }
