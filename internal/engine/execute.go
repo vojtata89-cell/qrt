@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -661,6 +662,10 @@ type verdict struct {
 func (e *Engine) finalCheck(ctx context.Context, pl project.Plan) (bool, error) {
 	if len(pl.Tasks) < 2 {
 		e.log("qrt", "You", "the plan is done")
+		return false, nil
+	}
+	if !slices.ContainsFunc(pl.Tasks, func(t project.Task) bool { return !e.elsewhere(t.Files) }) {
+		e.log("qrt", "You", "the plan is done, nothing in the project changed. Look at the result and write what you like.")
 		return false, nil
 	}
 	e.emit(PhaseMsg{"final check"})

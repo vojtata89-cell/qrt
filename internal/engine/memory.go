@@ -222,6 +222,7 @@ func (e *Engine) digest(news []Said, me agent.Worker) string {
 // where it is, when that changed, and what was said since it spoke last.
 func (e *Engine) context(w agent.Worker) string {
 	about := e.about(w)
+	next := e.nextImage()
 	e.mu.Lock()
 	since := e.mem.Heard[w]
 	if e.mem.Chat[w] == "" {
@@ -236,6 +237,7 @@ func (e *Engine) context(w agent.Worker) string {
 		b.WriteString(about + "\n\n")
 		e.mem.Told[w] = about
 	}
+	b.WriteString(next + "\n\n")
 	fresh := e.mem.Chat[w] == ""
 	if e.mem.Open[w] && !fresh {
 		b.WriteString("Your last turn was interrupted before you finished: the user stopped it or the app was closed. What you changed in files stayed. If you continue that work, look at git status first and do not start over.\n\n")

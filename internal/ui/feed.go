@@ -120,7 +120,7 @@ func (f *feed) restore(talk []engine.Said) {
 		if to == "You" {
 			to = ""
 		}
-		f.entries = append(f.entries, &entry{at: s.At, from: s.From, to: to, text: agent.Clean(s.Text), bad: s.Bad})
+		f.entries = append(f.entries, &entry{at: s.At, from: s.From, to: to, text: agent.Clean(engine.ImageFileRE.ReplaceAllString(s.Text, "")), bad: s.Bad})
 	}
 }
 

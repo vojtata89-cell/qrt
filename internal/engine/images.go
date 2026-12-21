@@ -56,6 +56,24 @@ func (e *Engine) images() []Image {
 	return l
 }
 
+// ownNumber is a number the model gave its proposal, only ours counts.
+var ownNumber = regexp.MustCompile(`(?i)^(?:n[áa]vrh|varianta|proposal|design|option|variant)\s*\d+\s*[:,.·–-]\s*`)
+
+// ImageFileRE finds the lines that tell models where the pictures are.
+var ImageFileRE = regexp.MustCompile(`(?m)^\[image \d+: .*, file .*\]$\n?`)
+
+// nextImage tells a model what number its next picture gets, so that the text,
+// the pictures and /images all speak about the same one.
+func (e *Engine) nextImage() string {
+	e.imageMu.Lock()
+	defer e.imageMu.Unlock()
+	n := 1
+	if l := e.images(); len(l) > 0 {
+		n = l[len(l)-1].N + 1
+	}
+	return fmt.Sprintf("If you send pictures now, the first one gets number %d and the others follow. Call them by these numbers and do not number them in any other way.", n)
+}
+
 // picturesHead begins the message that brings pictures.
 const picturesHead = "pictures, /images shows them side by side:"
 
@@ -187,6 +205,9 @@ func (e *Engine) keepImage(t turn, file, caption string) (Image, error) {
 	ext := imageTypes[http.DetectContentType(b)]
 	if ext == "" {
 		return Image{}, errors.New("it is not a PNG, JPEG, GIF or WebP picture")
+	}
+	if c := ownNumber.ReplaceAllString(caption, ""); c != "" {
+		caption = c
 	}
 	if caption == "" {
 		caption = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))

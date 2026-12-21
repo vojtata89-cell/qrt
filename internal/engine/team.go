@@ -141,7 +141,7 @@ func (e *Engine) where(t turn) string {
 		b.WriteString("\n" + n)
 	}
 	if t.edit {
-		b.WriteString("\n" + noteHow + "\n" + imageHow)
+		b.WriteString("\n" + noteHow + "\n" + imageHow + " " + e.nextImage())
 	} else if t.explore {
 		b.WriteString("\n" + noteFound)
 	}
@@ -186,7 +186,10 @@ func checking(cfg project.Config, me agent.Worker) string {
 	if other := me.Reviewer(); (me == agent.Sonnet || me == agent.Helium) && me != cfg.Lead {
 		if on(other) {
 			s += "- " + other.Label() + " checks your work. When you finish it, let " + other.Label() +
-				" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, and when " + other.Label() + " asked you for the work.\n"
+				" check it before you hand it over: write to them what was asked and list at most 8 claims or changes that matter most or that you are least sure of, each with file and line. Do not ask for a check of everything and do not ask them to forward the result. Put the corrections in and say who checked it. Skip this for plain facts, such as the result of a test run, for proposals and pictures, for fixes of a few lines, and when " + other.Label() + " asked you for the work.\n"
+		}
+		if !cfg.On(other) || other == cfg.Lead {
+			s += "- When you changed the project in the conversation and it is more than a small fix (about 3 files or 150 lines), ask " + cfg.Lead.Label() + " for a short check before you tell the user it is done. Write what was asked, what you changed and where, and above all what you did not try. Do not ask for a check of proposals, pictures and small fixes.\n"
 		}
 		if me == agent.Sonnet {
 			s += "- Medium code is yours: a well-defined feature or fix in a few files, and finishing what others started.\n"

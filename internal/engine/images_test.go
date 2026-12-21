@@ -109,3 +109,73 @@ func TestTaskOutsideProject(t *testing.T) {
 		t.Error("a task without any result passed")
 	}
 }
+
+// Proposals need no plan: one model makes them in the conversation, without
+// research, and the number it is told is the one the picture gets.
+func TestProposalsWithoutPlan(t *testing.T) {
+	r := setup(t)
+	research, asked := false, ""
+	r.g.f = func(context.Context, agent.Request, agent.OnPerm) (string, error) {
+		research = true
+		return `{"understanding":"u"}`, nil
+	}
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		if q.Model == agent.DefaultModels[agent.Opus] {
+			return `{"understanding":"wants to see","questions":[],"direct":"sonnet"}`, nil
+		}
+		asked = q.Prompt
+		put(q.Temp, "a.png", picture(t))
+		return "Which one?\n@image: " + q.Temp + "/a.png · Návrh 8: tiché menu", nil
+	}
+	r.e.Plan("pošli mi 4 návrhy menu")
+	if err := r.wait(); err != nil {
+		t.Fatal(err, r.logs)
+	}
+	if research || !strings.Contains(asked, "4 návrhy menu") || !strings.Contains(asked, "gets number 1 ") {
+		t.Errorf("research %v, %q", research, asked)
+	}
+	if l := r.e.images(); len(l) != 1 || l[0].Caption != "tiché menu" {
+		t.Errorf("%+v", l)
+	}
+	if r.e.Unfinished() != "" || !strings.Contains(r.e.nextImage(), "number 2 ") {
+		t.Error("the planning stayed open or the number is wrong")
+	}
+}
+
+// Drafts outside the project are judged by the user, not by a final check.
+func TestNoFinalCheckOfDrafts(t *testing.T) {
+	r := setup(t)
+	dir := filepath.Join(r.p.CacheDir(), "drafts")
+	final := false
+	r.c.f = func(_ context.Context, q agent.Request, _ agent.OnPerm) (string, error) {
+		final = final || strings.Contains(q.Prompt, "All tasks of the plan are done")
+		if q.Edit {
+			os.MkdirAll(dir, 0o700)
+			put(dir, "a.png", picture(t))
+		}
+		return `{"ok":true,"issues":[],"report":"fine"}`, nil
+	}
+	r.g.f = r.c.f
+	r.plan(project.Task{ID: "T1", Title: "a", Agent: agent.Sonnet, Files: []string{dir}}, project.Task{ID: "T2", Title: "b", Agent: agent.Opus, Files: []string{dir}, Deps: []string{"T1"}})
+	r.e.Execute()
+	if err := r.wait(); err != nil || final {
+		t.Error(err, "final check:", final)
+	}
+}
+
+// Without Neon a big change from the conversation goes to the lead.
+func TestBigChangeWithoutNeon(t *testing.T) {
+	r := setup(t)
+	const rule = "ask Opus for a short check"
+	if strings.Contains(checking(r.e.config(), agent.Sonnet), rule) {
+		t.Error("two checks at once")
+	}
+	r.p.Config.Off = []agent.Worker{agent.Neon}
+	r.e.Reload()
+	if !strings.Contains(checking(r.e.config(), agent.Sonnet), rule) || strings.Contains(checking(r.e.config(), agent.Helium), rule) {
+		t.Error("nobody checks Sonnet, or Helium is checked twice")
+	}
+	if s := ImageFileRE.ReplaceAllString("Which?\n[image 3: a, b, file /x/3.png]\nend", ""); s != "Which?\nend" {
+		t.Errorf("%q", s)
+	}
+}

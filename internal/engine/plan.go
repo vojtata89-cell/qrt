@@ -34,6 +34,7 @@ type leadReply struct {
 	Questions     []planQuestion `json:"questions"`
 	Research      string         `json:"research"` // what Neon should look into deeply
 	Clear         bool           `json:"clear"`
+	Direct        string         `json:"direct"`  // who makes proposals in the conversation, without a plan
 	Project       string         `json:"project"` // another project where the code really is
 }
 
@@ -84,7 +85,7 @@ func validHelper(r helperReply) error {
 }
 
 const leadShape = `End with a single JSON object:
-{"understanding":"2 to 4 sentences, how you understand the idea now","conflicts":["where your understanding differs from your colleague's"],"questions":[{"text":"question?","options":[{"label":"short option","desc":"what it means"}],"multi":false}],"research":"","project":"","clear":false}`
+{"understanding":"2 to 4 sentences, how you understand the idea now","conflicts":["where your understanding differs from your colleague's"],"questions":[{"text":"question?","options":[{"label":"short option","desc":"what it means"}],"multi":false}],"research":"","direct":"","project":"","clear":false}`
 
 // compound commands cannot be judged and the user would have to approve them by hand
 const simpleCommands = "When you run something in the terminal, run simple commands one at a time, without loops and complex constructs."
@@ -92,7 +93,7 @@ const simpleCommands = "When you run something in the terminal, run simple comma
 // updates keep the user informed in the lower part of the screen
 const updates = "While you work, keep the user posted: before each bigger step and whenever you learn something important, write one or two plain sentences saying what you found and what you do next. No code in these updates."
 
-const leadRules = `Ask thoroughly: 3 to 5 questions per round, each with 2 to 4 options (the user can always write their own answer). Ask about what changes the result: purpose, who will use it, what it must and must not do, look, data, technology, edge cases, how to tell it is done. Do not ask what you can find in the project or what was already said. Put the recommended option first. Always ask in the first two rounds. Fill "research" with a question for deeper research only when an important decision depends on it, otherwise leave it empty, your colleague already does the ordinary searching. When the code the idea is about is in another project of the user and not in this folder, put the name of that project into "project" right away and the app offers to switch there, otherwise leave it empty. Later set "clear" to true, but only when another answer would no longer change the plan. Write simply and without jargon. Do not change anything, only read.`
+const leadRules = `Ask thoroughly: 3 to 5 questions per round, each with 2 to 4 options (the user can always write their own answer). Ask about what changes the result: purpose, who will use it, what it must and must not do, look, data, technology, edge cases, how to tell it is done. Do not ask what you can find in the project or what was already said. Put the recommended option first. Always ask in the first two rounds. Fill "research" with a question for deeper research only when an important decision depends on it, otherwise leave it empty, your colleague already does the ordinary searching. When the code the idea is about is in another project of the user and not in this folder, put the name of that project into "project" right away and the app offers to switch there, otherwise leave it empty. When the user for now only wants to see proposals, drafts or pictures to choose from, no plan is needed: put the one team member who should make them (usually sonnet) into "direct", with no questions, and they do it with the user in the conversation. Leave it empty for everything else. Later set "clear" to true, but only when another answer would no longer change the plan. Write simply and without jargon. Do not change anything, only read.`
 
 const helperShape = updates + ` End with a single JSON object:
 {"understanding":"2 to 4 sentences, how you understand the idea now","findings":["specific finding, with the name of the site if it is from the web"],"questions":["what else your colleague should ask the user"]}
@@ -105,6 +106,18 @@ const cheap = "Keep it cheap, every file you open is paid for again in each late
 // redirects are addresses of search results. They are hundreds of random
 // characters long, models break them or get stuck copying them.
 var redirects = regexp.MustCompile(`https?://vertexaisearch\.cloud\.google\.com/[\w\-/?=&%]*`)
+
+// showMe finds ideas that may only want proposals. The research waits then,
+// because it is probably not needed.
+var showMe = regexp.MustCompile(`(?i)n[áa]vrh|proposal|mock-?up|draft|varianty|skin`)
+
+// direct is the member who makes proposals without a plan, or an empty name.
+func (e *Engine) direct(r leadReply) agent.Worker {
+	if w, ok := agent.ParseWorker(r.Direct); ok && e.on(w) {
+		return w
+	}
+	return ""
+}
 
 type helperOut struct {
 	who agent.Worker
@@ -123,6 +136,7 @@ type planner struct {
 	last        helperReply
 	round       int            // finished rounds of questions
 	ready       bool           // nothing more to ask, the plan can be written
+	direct      agent.Worker   // makes proposals instead of a plan
 	stayed      bool           // the user was asked about switching the project
 	wg          sync.WaitGroup // research still running
 }
@@ -242,6 +256,19 @@ func (e *Engine) plan(ctx context.Context, idea string, old savedPlanning) (err 
 	if action == "cancel" {
 		os.Remove(e.planningPath())
 		return nil
+	}
+	if action == "direct" {
+		cancel()
+		p.wg.Wait()
+		os.Remove(e.planningPath())
+		e.log("qrt", p.direct.Label(), "no plan is needed for proposals, you make them right here with the user")
+		text := idea
+		if p.transcript.Len() > 0 {
+			text += "\n\nWhat the user answered so far:\n" + p.transcript.String()
+		}
+		left := maxMessages
+		_, err := e.converse(ctx, talker{who: p.direct}, "", text+"\n\n(The user wants to see proposals and choose. Make them now and send them as pictures, change nothing in the project yet.)", &left)
+		return err
 	}
 	p.ready = true
 	p.save()
@@ -393,9 +420,15 @@ func (p *planner) partners() string {
 func (p *planner) interview(ctx context.Context) (string, error) {
 	e := p.e
 	var bg <-chan helperOut
-	if p.last.Understanding == "" {
+	study := func() {
 		bg = p.research(ctx, p.help, "We are planning this idea with the user:\n"+p.idea+
 			"\n\nYour colleague is asking the user questions. Meanwhile, go through the project in the current folder and search the web: similar solutions, suitable libraries, current versions, limits and risks. "+cheap+" The details come later with the user's answers. Do not change anything. "+p.e.commands()+"\n"+helperShape)
+	}
+	later := false
+	if p.last.Understanding == "" {
+		if later = showMe.MatchString(p.idea); !later {
+			study()
+		}
 	}
 	prompt := "You help the user clarify an idea that will then become a plan for a team of AI agents.\n\nIdea:\n" +
 		p.idea + "\n\nThe project is in the current folder, take a quick look around. "
@@ -410,7 +443,7 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 				if err := validLead(r); err != nil {
 					return err
 				}
-				if len(r.Questions) == 0 && e.sibling(r.Project) == "" && !(r.Clear && round > minRounds) {
+				if len(r.Questions) == 0 && e.direct(r) == "" && e.sibling(r.Project) == "" && !(r.Clear && round > minRounds) {
 					return errors.New("questions are missing, keep asking for now")
 				}
 				return nil
@@ -425,6 +458,13 @@ func (p *planner) interview(ctx context.Context) (string, error) {
 			if gone, err := p.elsewhere(ctx, dir); err != nil || gone {
 				return "cancel", err
 			}
+		}
+		if p.direct = e.direct(r); p.direct != "" && len(r.Questions) == 0 {
+			return "direct", nil
+		}
+		if later {
+			later = false
+			study()
 		}
 		if len(r.Questions) == 0 || round > maxRounds {
 			e.log(p.lead.Label(), "", "everything is clear, writing the plan")
