@@ -147,6 +147,14 @@ The permissions you choose apply to projects you open for the first time too. Un
 go test -race ./...
 ```
 
+## License
+
+Copyright (C) 2026 vojt ([vojtata89-cell](https://github.com/vojtata89-cell))
+
+qrt is free software under the [GNU General Public License, version 3](LICENSE) or any later version. You may use, change and share it. When you share it, changed or not, you must keep the copyright notice, use the same license and provide the source code. It comes with no warranty.
+
+The libraries it uses are listed in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+
 ---
 
 qrt is an independent project. It is not made or endorsed by Anthropic or Google.
